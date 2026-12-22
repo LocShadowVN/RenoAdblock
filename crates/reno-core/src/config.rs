@@ -1,0 +1,423 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Language {
+    #[default]
+    English,
+    Vietnamese,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum FilterCategory {
+    Ads,
+    Privacy,
+    Annoyances,
+    Security,
+    Regional,
+    Custom,
+}
+
+impl FilterCategory {
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Ads, Language::English) => "Ad Blocking",
+            (Self::Ads, Language::Vietnamese) => "Chặn quảng cáo",
+            (Self::Privacy, Language::English) => "Privacy & Trackers",
+            (Self::Privacy, Language::Vietnamese) => "Quyền riêng tư",
+            (Self::Annoyances, Language::English) => "Annoyances",
+            (Self::Annoyances, Language::Vietnamese) => "Phiền toái",
+            (Self::Security, Language::English) => "Security & Malware",
+            (Self::Security, Language::Vietnamese) => "Bảo mật & Mã độc",
+            (Self::Regional, Language::English) => "Regional",
+            (Self::Regional, Language::Vietnamese) => "Khu vực",
+            (Self::Custom, Language::English) => "Custom",
+            (Self::Custom, Language::Vietnamese) => "Tùy chỉnh",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterSubscription {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub url: String,
+    pub category: FilterCategory,
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
+    pub last_updated: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    pub bind_addr: String,
+    pub port: u16,
+    pub https_filtering: bool,
+    pub auto_system_proxy: bool,
+    pub https_bypass_domains: Vec<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1".to_string(),
+            port: 8888,
+            https_filtering: true,
+            auto_system_proxy: false,
+            https_bypass_domains: default_https_bypass_domains(),
+        }
+    }
+}
+
+pub fn default_https_bypass_domains() -> Vec<String> {
+    vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+        "apple.com".to_string(),
+        "icloud.com".to_string(),
+        "windowsupdate.com".to_string(),
+        "update.microsoft.com".to_string(),
+        "ocsp.digicert.com".to_string(),
+        "ocsp.pki.goog".to_string(),
+        "accounts.google.com".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DnsUpstream {
+    #[default]
+    CloudflareDoH,
+    Quad9DoH,
+    AdGuardDoH,
+    GoogleDoH,
+    CustomUdp(String),
+    CustomDoH(String),
+}
+
+impl DnsUpstream {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::CloudflareDoH => "Cloudflare DoH (1.1.1.1)".to_string(),
+            Self::Quad9DoH => "Quad9 DoH (9.9.9.9)".to_string(),
+            Self::AdGuardDoH => "AdGuard DNS DoH".to_string(),
+            Self::GoogleDoH => "Google DoH (8.8.8.8)".to_string(),
+            Self::CustomUdp(addr) => format!("Custom UDP ({addr})"),
+            Self::CustomDoH(url) => format!("Custom DoH ({url})"),
+        }
+    }
+
+    pub fn doh_url(&self) -> Option<&str> {
+        match self {
+            Self::CloudflareDoH => Some("https://1.1.1.1/dns-query"),
+            Self::Quad9DoH => Some("https://9.9.9.9/dns-query"),
+            Self::AdGuardDoH => Some("https://dns.adguard-dns.com/dns-query"),
+            Self::GoogleDoH => Some("https://8.8.8.8/dns-query"),
+            Self::CustomDoH(url) => Some(url.as_str()),
+            Self::CustomUdp(_) => None,
+        }
+    }
+
+    pub fn udp_fallback(&self) -> &str {
+        match self {
+            Self::CloudflareDoH => "1.1.1.1:53",
+            Self::Quad9DoH => "9.9.9.9:53",
+            Self::AdGuardDoH => "94.140.14.14:53",
+            Self::GoogleDoH => "8.8.8.8:53",
+            Self::CustomUdp(addr) => addr.as_str(),
+            Self::CustomDoH(_) => "1.1.1.1:53",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DnsBlockMode {
+    #[default]
+    ZeroIp,
+    NxDomain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    pub bind_addr: String,
+    pub port: u16,
+    pub upstream: DnsUpstream,
+    pub block_cname_cloaking: bool,
+    pub block_mode: DnsBlockMode,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind_addr: "127.0.0.1".to_string(),
+            port: 5353,
+            upstream: DnsUpstream::CloudflareDoH,
+            block_cname_cloaking: true,
+            block_mode: DnsBlockMode::ZeroIp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StealthConfig {
+    pub enabled: bool,
+    pub strip_tracking_params: bool,
+    pub send_dnt: bool,
+    pub send_gpc: bool,
+    pub hide_referrer_third_party: bool,
+    pub block_third_party_cookies: bool,
+    pub strip_tracking_headers: bool,
+    pub mask_client_hints: bool,
+    pub mask_user_agent: bool,
+    pub custom_user_agent: String,
+    pub block_webrtc_leak: bool,
+    pub cosmetic_filtering: bool,
+    pub block_beacons: bool,
+}
+
+impl Default for StealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strip_tracking_params: true,
+            send_dnt: true,
+            send_gpc: true,
+            hide_referrer_third_party: true,
+            block_third_party_cookies: true,
+            strip_tracking_headers: true,
+            mask_client_hints: true,
+            mask_user_agent: false,
+            custom_user_agent:
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    .to_string(),
+            block_webrtc_leak: true,
+            cosmetic_filtering: true,
+            block_beacons: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    pub theme: ThemeMode,
+    pub language: Language,
+    pub launch_at_startup: bool,
+    pub auto_update_hours: u32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            language: Language::English,
+            launch_at_startup: false,
+            auto_update_hours: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub protection_enabled: bool,
+    pub proxy: ProxyConfig,
+    pub dns: DnsConfig,
+    pub stealth: StealthConfig,
+    pub ui: UiConfig,
+    pub subscriptions: Vec<FilterSubscription>,
+    pub allowlist: Vec<String>,
+    pub user_rules: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            protection_enabled: true,
+            proxy: ProxyConfig::default(),
+            dns: DnsConfig::default(),
+            stealth: StealthConfig::default(),
+            ui: UiConfig::default(),
+            subscriptions: default_subscriptions(),
+            allowlist: Vec::new(),
+            user_rules: default_user_rules_template().to_string(),
+        }
+    }
+}
+
+pub fn default_user_rules_template() -> &'static str {
+    "! RenoAdblock Custom User Rules (EasyList / AdGuard / Hosts syntax)\n\
+     ! Examples:\n\
+     ! ||ads.example.com^\n\
+     ! @@||trusted-site.com^$document\n\
+     ! example.com##.sponsored-banner\n\
+     ! ||tracker.example.net^$removeparam=ref_id\n"
+}
+
+pub fn default_subscriptions() -> Vec<FilterSubscription> {
+    vec![
+        FilterSubscription {
+            id: "renoadblock-starter".to_string(),
+            name: "RenoAdblock Built-in Shield".to_string(),
+            description: "Curated offline protection for major ad networks, trackers, telemetry, cosmetic elements, and URL parameters.".to_string(),
+            url: "builtin://starter".to_string(),
+            category: FilterCategory::Ads,
+            enabled: true,
+            builtin: true,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "easylist".to_string(),
+            name: "EasyList".to_string(),
+            description: "Primary filter list that removes most adverts from international webpages, including unwanted frames, images and objects.".to_string(),
+            url: "https://easylist.to/easylist/easylist.txt".to_string(),
+            category: FilterCategory::Ads,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "easyprivacy".to_string(),
+            name: "EasyPrivacy".to_string(),
+            description: "Blocks web trackers, analytics scripts, web bugs, and telemetry collectors across the web.".to_string(),
+            url: "https://easylist.to/easylist/easyprivacy.txt".to_string(),
+            category: FilterCategory::Privacy,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "adguard-base".to_string(),
+            name: "AdGuard Base Filter".to_string(),
+            description: "AdGuard's comprehensive English ad-blocking ruleset with modern anti-circumvention filters.".to_string(),
+            url: "https://filters.adtidy.org/extension/ublock/filters/2_without_easylist.txt".to_string(),
+            category: FilterCategory::Ads,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "adguard-tracking".to_string(),
+            name: "AdGuard Tracking Protection".to_string(),
+            description: "Comprehensive list of online counters, web analytics, and $removeparam tracking strippers.".to_string(),
+            url: "https://filters.adtidy.org/extension/ublock/filters/3.txt".to_string(),
+            category: FilterCategory::Privacy,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "adguard-annoyances".to_string(),
+            name: "AdGuard Annoyances".to_string(),
+            description: "Blocks irritating elements including cookie notices, third-party widgets, and in-page popups.".to_string(),
+            url: "https://filters.adtidy.org/extension/ublock/filters/14.txt".to_string(),
+            category: FilterCategory::Annoyances,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "peter-lowe".to_string(),
+            name: "Peter Lowe's Ad & Tracking List".to_string(),
+            description: "High-precision curated list of ad servers and tracking domains with minimal false positives.".to_string(),
+            url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext".to_string(),
+            category: FilterCategory::Privacy,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "urlhaus-malware".to_string(),
+            name: "URLHaus Malicious URL Blocklist".to_string(),
+            description: "Protects against active malware distribution, phishing, and malicious payload hosts.".to_string(),
+            url: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt".to_string(),
+            category: FilterCategory::Security,
+            enabled: true,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "abpvn".to_string(),
+            name: "ABPVN List (Vietnamese)".to_string(),
+            description: "Specialized ad and tracker filter list for Vietnamese websites and news portals.".to_string(),
+            url: "https://raw.githubusercontent.com/abpvn/abpvn/master/filter/abpvn.txt".to_string(),
+            category: FilterCategory::Regional,
+            enabled: false,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+        FilterSubscription {
+            id: "oisd-small".to_string(),
+            name: "OISD Small (All-in-One)".to_string(),
+            description: "Broad domain-level blocklist prioritizing compatibility and low breakage across apps.".to_string(),
+            url: "https://small.oisd.nl/".to_string(),
+            category: FilterCategory::Ads,
+            enabled: false,
+            builtin: false,
+            rule_count: 0,
+            last_updated: None,
+            last_error: None,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_roundtrips_toml() {
+        let cfg = AppConfig::default();
+        let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
+        let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize config");
+        assert_eq!(cfg, decoded);
+        assert!(decoded.subscriptions.iter().any(|s| s.id == "easyprivacy"));
+        assert!(decoded.subscriptions.iter().any(|s| s.id == "easylist"));
+        assert!(decoded.subscriptions.iter().any(|s| s.id == "adguard-tracking"));
+    }
+
+    #[test]
+    fn dns_upstream_endpoints_are_valid() {
+        assert_eq!(
+            DnsUpstream::CloudflareDoH.doh_url(),
+            Some("https://1.1.1.1/dns-query")
+        );
+        assert_eq!(DnsUpstream::CustomUdp("1.0.0.1:53".into()).doh_url(), None);
+        assert_eq!(
+            DnsUpstream::CustomUdp("1.0.0.1:53".into()).udp_fallback(),
+            "1.0.0.1:53"
+        );
+    }
+}

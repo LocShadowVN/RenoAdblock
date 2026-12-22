@@ -1,0 +1,23 @@
+[package]
+name = "reno-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+reno-core.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rustls-webpki.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true

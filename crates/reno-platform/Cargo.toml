@@ -1,0 +1,12 @@
+[package]
+name = "reno-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dirs.workspace = true
+open.workspace = true
+reno-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

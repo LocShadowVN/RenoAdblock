@@ -1,0 +1,822 @@
+use chrono::Utc;
+use iced::widget::text_editor;
+use iced::Task;
+use reno_core::{
+    AppConfig, AppPaths, DnsBlockMode, DnsUpstream, FilterCategory, FilterSubscription, Language,
+    LogFilter, RequestLogEntry, StatsSnapshot, TelemetryHub, ThemeMode,
+};
+use reno_engine::{
+    FilterEngine, FilterEngineBuilder, FilterUpdateResult, FilterUpdater, ResourceType, TestReport,
+    BUILTIN_STARTER_RULES,
+};
+use reno_platform::{CaInstallReport, SystemProxyReport};
+use reno_proxy::{ProtectionService, ServiceStatus};
+use reno_tls::CertAuthority;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Dashboard,
+    Filters,
+    Stealth,
+    Log,
+    Rules,
+    Network,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterCategoryTab {
+    All,
+    Ads,
+    Privacy,
+    Annoyances,
+    Security,
+    Regional,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsUpstreamChoice {
+    CloudflareDoH,
+    Quad9DoH,
+    AdGuardDoH,
+    GoogleDoH,
+}
+
+impl DnsUpstreamChoice {
+    pub const ALL: &'static [Self] = &[
+        Self::CloudflareDoH,
+        Self::Quad9DoH,
+        Self::AdGuardDoH,
+        Self::GoogleDoH,
+    ];
+
+    pub fn from_upstream(u: &DnsUpstream) -> Self {
+        match u {
+            DnsUpstream::Quad9DoH => Self::Quad9DoH,
+            DnsUpstream::AdGuardDoH => Self::AdGuardDoH,
+            DnsUpstream::GoogleDoH => Self::GoogleDoH,
+            _ => Self::CloudflareDoH,
+        }
+    }
+
+    pub fn into_upstream(self) -> DnsUpstream {
+        match self {
+            Self::CloudflareDoH => DnsUpstream::CloudflareDoH,
+            Self::Quad9DoH => DnsUpstream::Quad9DoH,
+            Self::AdGuardDoH => DnsUpstream::AdGuardDoH,
+            Self::GoogleDoH => DnsUpstream::GoogleDoH,
+        }
+    }
+}
+
+impl std::fmt::Display for DnsUpstreamChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CloudflareDoH => write!(f, "Cloudflare DoH (1.1.1.1)"),
+            Self::Quad9DoH => write!(f, "Quad9 DoH (9.9.9.9)"),
+            Self::AdGuardDoH => write!(f, "AdGuard DNS DoH"),
+            Self::GoogleDoH => write!(f, "Google DoH (8.8.8.8)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TesterResourceChoice {
+    Script,
+    Document,
+    Image,
+    XmlHttpRequest,
+    Stylesheet,
+    Subdocument,
+}
+
+impl TesterResourceChoice {
+    pub const ALL: &'static [Self] = &[
+        Self::Script,
+        Self::Document,
+        Self::Image,
+        Self::XmlHttpRequest,
+        Self::Stylesheet,
+        Self::Subdocument,
+    ];
+
+    pub fn to_resource_type(self) -> ResourceType {
+        match self {
+            Self::Script => ResourceType::Script,
+            Self::Document => ResourceType::Document,
+            Self::Image => ResourceType::Image,
+            Self::XmlHttpRequest => ResourceType::XmlHttpRequest,
+            Self::Stylesheet => ResourceType::Stylesheet,
+            Self::Subdocument => ResourceType::Subdocument,
+        }
+    }
+}
+
+impl std::fmt::Display for TesterResourceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_resource_type().label())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Navigate(Page),
+    Tick,
+    ToggleProtection(bool),
+    ToggleSystemProxy(bool),
+    ToggleTheme,
+    SetLanguage(Language),
+    ToggleChartPause,
+    ResetStats,
+
+    // Filters
+    SelectFilterCategory(FilterCategoryTab),
+    FilterSearchChanged(String),
+    ToggleSubscription(String, bool),
+    UpdateAllFilters,
+    UpdateSingleFilter(String),
+    FiltersUpdated(Vec<FilterUpdateResult>),
+    NewFilterNameChanged(String),
+    NewFilterUrlChanged(String),
+    AddCustomFilter,
+    RemoveCustomFilter(String),
+
+    // Stealth Mode
+    ToggleStealthMaster(bool),
+    ToggleStealthParams(bool),
+    ToggleStealthDnt(bool),
+    ToggleStealthGpc(bool),
+    ToggleStealthReferer(bool),
+    ToggleStealth3pCookies(bool),
+    ToggleStealthHeaders(bool),
+    ToggleStealthClientHints(bool),
+    ToggleStealthWebRtc(bool),
+    ToggleStealthCosmetic(bool),
+    ToggleStealthBeacons(bool),
+    ToggleStealthUserAgent(bool),
+    CustomUaChanged(String),
+
+    // Filtering Log
+    LogSearchChanged(String),
+    LogFilterChanged(LogFilter),
+    ToggleLogPause,
+    ClearLog,
+    QuickBlockDomain(String),
+    QuickAllowDomain(String),
+
+    // User Rules & Allowlist & Tester
+    UserRulesEdited(text_editor::Action),
+    SaveUserRules,
+    NewAllowDomainChanged(String),
+    AddAllowDomain,
+    RemoveAllowDomain(String),
+    TesterUrlChanged(String),
+    TesterPageHostChanged(String),
+    TesterResourceChanged(TesterResourceChoice),
+    RunRuleTester,
+
+    // Network / HTTPS / DNS
+    ProxyPortChanged(String),
+    DnsPortChanged(String),
+    ToggleHttpsFiltering(bool),
+    ToggleDnsEnabled(bool),
+    SelectDnsUpstream(DnsUpstreamChoice),
+    ToggleDnsCname(bool),
+    SetDnsBlockMode(DnsBlockMode),
+    ApplyNetworkSettings,
+    FlushDnsCache,
+    InstallRootCa,
+    OpenCertFolder,
+    NewBypassDomainChanged(String),
+    AddBypassDomain,
+    RemoveBypassDomain(String),
+
+    // Settings
+    ToggleLaunchAtStartup(bool),
+    ToggleAutoSystemProxy(bool),
+    OpenDataFolder,
+    DismissBanner,
+}
+
+pub struct RenoApp {
+    pub paths: AppPaths,
+    pub config: AppConfig,
+    pub service: Arc<ProtectionService>,
+    pub page: Page,
+    pub stats: StatsSnapshot,
+    pub service_status: ServiceStatus,
+    pub system_proxy_enabled: bool,
+    pub system_proxy_note: Option<String>,
+    pub ca_fingerprint: String,
+    pub ca_install_report: Option<CaInstallReport>,
+
+    // Live views state
+    pub chart_paused: bool,
+    pub log_paused: bool,
+    pub log_filter: LogFilter,
+    pub log_search: String,
+    pub log_entries: Vec<RequestLogEntry>,
+
+    // Filters view state
+    pub filter_category: FilterCategoryTab,
+    pub filter_search: String,
+    pub updating_filters: bool,
+    pub new_filter_name: String,
+    pub new_filter_url: String,
+
+    // Rules & Tester view state
+    pub user_rules_editor: text_editor::Content,
+    pub new_allow_domain: String,
+    pub tester_url: String,
+    pub tester_page_host: String,
+    pub tester_resource: TesterResourceChoice,
+    pub tester_report: Option<TestReport>,
+
+    // Network inputs
+    pub proxy_port_input: String,
+    pub dns_port_input: String,
+    pub new_bypass_domain: String,
+
+    // Toast/Banner feedback
+    pub status_banner: Option<(bool, String)>, // (is_error, message)
+}
+
+impl RenoApp {
+    pub fn boot() -> (Self, Task<Message>) {
+        let paths = AppPaths::discover();
+        let _ = paths.ensure_dirs();
+        let mut config = paths.load_config().unwrap_or_default();
+
+        let engine = build_engine_from_config(&paths, &mut config);
+        let ca = CertAuthority::load_or_create(&paths).expect("initialize local Root CA");
+        let ca_fingerprint = ca.fingerprint_sha256();
+        let telemetry = TelemetryHub::new(5_000);
+        let service = ProtectionService::new(engine, config.clone(), ca, telemetry);
+        service.start_or_restart(&config);
+
+        let mut system_proxy_enabled = false;
+        let mut system_proxy_note = None;
+        if config.proxy.auto_system_proxy
+            && let Ok(rep) =
+                reno_platform::enable_system_proxy(&config.proxy.bind_addr, config.proxy.port)
+            {
+                system_proxy_enabled = rep.enabled;
+                system_proxy_note = Some(rep.message);
+            }
+
+        let _ = paths.save_config(&config);
+        let stats = service.telemetry().snapshot();
+        let service_status = service.status();
+        let user_rules_editor = text_editor::Content::with_text(&config.user_rules);
+        let proxy_port_input = config.proxy.port.to_string();
+        let dns_port_input = config.dns.port.to_string();
+
+        let app = Self {
+            paths,
+            config,
+            service,
+            page: Page::Dashboard,
+            stats,
+            service_status,
+            system_proxy_enabled,
+            system_proxy_note,
+            ca_fingerprint,
+            ca_install_report: None,
+            chart_paused: false,
+            log_paused: false,
+            log_filter: LogFilter::All,
+            log_search: String::new(),
+            log_entries: Vec::new(),
+            filter_category: FilterCategoryTab::All,
+            filter_search: String::new(),
+            updating_filters: false,
+            new_filter_name: String::new(),
+            new_filter_url: String::new(),
+            user_rules_editor,
+            new_allow_domain: String::new(),
+            tester_url: "https://ads.doubleclick.net/pagead/js/adsbygoogle.js?utm_source=test"
+                .to_string(),
+            tester_page_host: "example.com".to_string(),
+            tester_resource: TesterResourceChoice::Script,
+            tester_report: None,
+            proxy_port_input,
+            dns_port_input,
+            new_bypass_domain: String::new(),
+            status_banner: None,
+        };
+
+        (app, Task::none())
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        crate::theme::iced_theme(self.config.ui.theme)
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Navigate(p) => {
+                self.page = p;
+                if p == Page::Log {
+                    self.refresh_log();
+                }
+            }
+            Message::Tick => {
+                if !self.chart_paused {
+                    self.stats = self.service.telemetry().snapshot();
+                }
+                self.service_status = self.service.status();
+                if !self.log_paused && self.page == Page::Log {
+                    self.refresh_log();
+                }
+            }
+            Message::ToggleProtection(on) => {
+                self.config.protection_enabled = on;
+                self.sync_config();
+            }
+            Message::ToggleSystemProxy(on) => {
+                let res: Result<SystemProxyReport, _> = if on {
+                    reno_platform::enable_system_proxy(
+                        &self.config.proxy.bind_addr,
+                        self.config.proxy.port,
+                    )
+                } else {
+                    reno_platform::disable_system_proxy()
+                };
+                match res {
+                    Ok(rep) => {
+                        self.system_proxy_enabled = rep.enabled;
+                        self.system_proxy_note = Some(rep.message.clone());
+                        self.status_banner = Some((false, rep.message));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((true, e.to_string()));
+                    }
+                }
+            }
+            Message::ToggleTheme => {
+                self.config.ui.theme = match self.config.ui.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+                self.save_config();
+            }
+            Message::SetLanguage(lang) => {
+                self.config.ui.language = lang;
+                self.save_config();
+            }
+            Message::ToggleChartPause => {
+                self.chart_paused = !self.chart_paused;
+            }
+            Message::ResetStats => {
+                self.service.telemetry().reset_stats();
+                self.stats = self.service.telemetry().snapshot();
+            }
+
+            // Filters
+            Message::SelectFilterCategory(cat) => self.filter_category = cat,
+            Message::FilterSearchChanged(s) => self.filter_search = s,
+            Message::ToggleSubscription(id, enabled) => {
+                if let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == id) {
+                    sub.enabled = enabled;
+                }
+                self.rebuild_engine_and_save();
+            }
+            Message::UpdateAllFilters => {
+                if !self.updating_filters {
+                    self.updating_filters = true;
+                    let paths = self.paths.clone();
+                    let subs: Vec<FilterSubscription> = self
+                        .config
+                        .subscriptions
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .cloned()
+                        .collect();
+                    return Task::perform(run_filter_updates(paths, subs), Message::FiltersUpdated);
+                }
+            }
+            Message::UpdateSingleFilter(id) => {
+                if !self.updating_filters
+                    && let Some(sub) = self.config.subscriptions.iter().find(|s| s.id == id).cloned()
+                    {
+                        self.updating_filters = true;
+                        let paths = self.paths.clone();
+                        return Task::perform(
+                            run_filter_updates(paths, vec![sub]),
+                            Message::FiltersUpdated,
+                        );
+                    }
+            }
+            Message::FiltersUpdated(results) => {
+                self.updating_filters = false;
+                let mut ok_count = 0usize;
+                let mut err_count = 0usize;
+                for res in results {
+                    if let Some(sub) = self
+                        .config
+                        .subscriptions
+                        .iter_mut()
+                        .find(|s| s.id == res.subscription_id)
+                    {
+                        if let Some(err) = res.error {
+                            sub.last_error = Some(err);
+                            err_count += 1;
+                        } else {
+                            sub.rule_count = res.rule_lines;
+                            sub.last_updated = Some(Utc::now());
+                            sub.last_error = None;
+                            ok_count += 1;
+                        }
+                    }
+                }
+                self.rebuild_engine_and_save();
+                let msg = if err_count == 0 {
+                    format!(
+                        "Updated {ok_count} filter list(s). Active rules: {}.",
+                        self.stats.active_rules
+                    )
+                } else {
+                    format!(
+                        "Updated {ok_count} list(s), {err_count} failed (cached/built-in rules remain active)."
+                    )
+                };
+                self.status_banner = Some((err_count > 0, msg));
+            }
+            Message::NewFilterNameChanged(s) => self.new_filter_name = s,
+            Message::NewFilterUrlChanged(s) => self.new_filter_url = s,
+            Message::AddCustomFilter => {
+                let url = self.new_filter_url.trim().to_string();
+                if !url.is_empty() {
+                    let name = if self.new_filter_name.trim().is_empty() {
+                        url.clone()
+                    } else {
+                        self.new_filter_name.trim().to_string()
+                    };
+                    let id = format!("custom-{}", Utc::now().timestamp_millis());
+                    let sub = FilterSubscription {
+                        id: id.clone(),
+                        name,
+                        description: format!("Custom subscription: {url}"),
+                        url,
+                        category: FilterCategory::Custom,
+                        enabled: true,
+                        builtin: false,
+                        rule_count: 0,
+                        last_updated: None,
+                        last_error: None,
+                    };
+                    self.config.subscriptions.push(sub.clone());
+                    self.new_filter_name.clear();
+                    self.new_filter_url.clear();
+                    self.save_config();
+                    self.updating_filters = true;
+                    let paths = self.paths.clone();
+                    return Task::perform(
+                        run_filter_updates(paths, vec![sub]),
+                        Message::FiltersUpdated,
+                    );
+                }
+            }
+            Message::RemoveCustomFilter(id) => {
+                self.config
+                    .subscriptions
+                    .retain(|s| !(s.id == id && s.category == FilterCategory::Custom));
+                self.rebuild_engine_and_save();
+            }
+
+            // Stealth Mode
+            Message::ToggleStealthMaster(v) => {
+                self.config.stealth.enabled = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthParams(v) => {
+                self.config.stealth.strip_tracking_params = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthDnt(v) => {
+                self.config.stealth.send_dnt = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthGpc(v) => {
+                self.config.stealth.send_gpc = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthReferer(v) => {
+                self.config.stealth.hide_referrer_third_party = v;
+                self.sync_config();
+            }
+            Message::ToggleStealth3pCookies(v) => {
+                self.config.stealth.block_third_party_cookies = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthHeaders(v) => {
+                self.config.stealth.strip_tracking_headers = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthClientHints(v) => {
+                self.config.stealth.mask_client_hints = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthWebRtc(v) => {
+                self.config.stealth.block_webrtc_leak = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthCosmetic(v) => {
+                self.config.stealth.cosmetic_filtering = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthBeacons(v) => {
+                self.config.stealth.block_beacons = v;
+                self.sync_config();
+            }
+            Message::ToggleStealthUserAgent(v) => {
+                self.config.stealth.mask_user_agent = v;
+                self.sync_config();
+            }
+            Message::CustomUaChanged(ua) => {
+                self.config.stealth.custom_user_agent = ua;
+                self.sync_config();
+            }
+
+            // Log
+            Message::LogSearchChanged(s) => {
+                self.log_search = s;
+                self.refresh_log();
+            }
+            Message::LogFilterChanged(f) => {
+                self.log_filter = f;
+                self.refresh_log();
+            }
+            Message::ToggleLogPause => self.log_paused = !self.log_paused,
+            Message::ClearLog => {
+                self.service.telemetry().log.clear();
+                self.log_entries.clear();
+            }
+            Message::QuickBlockDomain(host) => {
+                let norm = reno_engine::normalize_host(&host);
+                if !norm.is_empty() {
+                    let rule = format!("||{norm}^");
+                    if !self.config.user_rules.contains(&rule) {
+                        if !self.config.user_rules.ends_with('\n') && !self.config.user_rules.is_empty()
+                        {
+                            self.config.user_rules.push('\n');
+                        }
+                        self.config.user_rules.push_str(&rule);
+                        self.config.user_rules.push('\n');
+                        self.user_rules_editor =
+                            text_editor::Content::with_text(&self.config.user_rules);
+                    }
+                    self.config.allowlist.retain(|d| d != &norm);
+                    self.rebuild_engine_and_save();
+                    self.status_banner = Some((false, format!("Added block rule: {rule}")));
+                }
+            }
+            Message::QuickAllowDomain(host) => {
+                let norm = reno_engine::normalize_host(&host);
+                if !norm.is_empty() && !self.config.allowlist.contains(&norm) {
+                    self.config.allowlist.push(norm.clone());
+                    self.rebuild_engine_and_save();
+                    self.status_banner = Some((false, format!("Added {norm} to Allowlist")));
+                }
+            }
+
+            // Rules & Allowlist & Tester
+            Message::UserRulesEdited(action) => {
+                self.user_rules_editor.perform(action);
+            }
+            Message::SaveUserRules => {
+                self.config.user_rules = self.user_rules_editor.text();
+                self.rebuild_engine_and_save();
+                self.status_banner = Some((
+                    false,
+                    format!(
+                        "User rules compiled & reloaded ({} active rules).",
+                        self.stats.active_rules
+                    ),
+                ));
+            }
+            Message::NewAllowDomainChanged(s) => self.new_allow_domain = s,
+            Message::AddAllowDomain => {
+                let norm = reno_engine::normalize_host(&self.new_allow_domain);
+                if !norm.is_empty() && !self.config.allowlist.contains(&norm) {
+                    self.config.allowlist.push(norm);
+                    self.new_allow_domain.clear();
+                    self.rebuild_engine_and_save();
+                }
+            }
+            Message::RemoveAllowDomain(dom) => {
+                self.config.allowlist.retain(|d| d != &dom);
+                self.rebuild_engine_and_save();
+            }
+            Message::TesterUrlChanged(s) => self.tester_url = s,
+            Message::TesterPageHostChanged(s) => self.tester_page_host = s,
+            Message::TesterResourceChanged(r) => self.tester_resource = r,
+            Message::RunRuleTester => {
+                let url = self.tester_url.trim();
+                if !url.is_empty() {
+                    let page = self.tester_page_host.trim();
+                    let page_opt = if page.is_empty() { None } else { Some(page) };
+                    let engine = self.service.engine();
+                    let report = engine.test_url(
+                        url,
+                        page_opt,
+                        self.tester_resource.to_resource_type(),
+                        self.config.stealth.enabled && self.config.stealth.strip_tracking_params,
+                    );
+                    self.tester_report = Some(report);
+                }
+            }
+
+            // Network / HTTPS / DNS
+            Message::ProxyPortChanged(s) => self.proxy_port_input = s,
+            Message::DnsPortChanged(s) => self.dns_port_input = s,
+            Message::ToggleHttpsFiltering(v) => {
+                self.config.proxy.https_filtering = v;
+                self.sync_config();
+            }
+            Message::ToggleDnsEnabled(v) => {
+                self.config.dns.enabled = v;
+                self.save_config();
+                self.service.update_config(self.config.clone());
+                self.service.start_or_restart(&self.config);
+                self.service_status = self.service.status();
+            }
+            Message::SelectDnsUpstream(choice) => {
+                self.config.dns.upstream = choice.into_upstream();
+                self.service.flush_dns_cache();
+                self.sync_config();
+            }
+            Message::ToggleDnsCname(v) => {
+                self.config.dns.block_cname_cloaking = v;
+                self.sync_config();
+            }
+            Message::SetDnsBlockMode(mode) => {
+                self.config.dns.block_mode = mode;
+                self.sync_config();
+            }
+            Message::ApplyNetworkSettings => {
+                match (
+                    self.proxy_port_input.trim().parse::<u16>(),
+                    self.dns_port_input.trim().parse::<u16>(),
+                ) {
+                    (Ok(p_port), Ok(d_port)) if p_port >= 1024 && d_port >= 53 => {
+                        self.config.proxy.port = p_port;
+                        self.config.dns.port = d_port;
+                        self.save_config();
+                        self.service.update_config(self.config.clone());
+                        self.service.start_or_restart(&self.config);
+                        self.service_status = self.service.status();
+                        self.status_banner = Some((
+                            false,
+                            format!("Listeners restarted: Proxy :{p_port}, DNS :{d_port}"),
+                        ));
+                    }
+                    _ => {
+                        self.status_banner =
+                            Some((true, "Please enter valid ports (Proxy >= 1024, DNS >= 53).".into()));
+                    }
+                }
+            }
+            Message::FlushDnsCache => {
+                self.service.flush_dns_cache();
+                self.status_banner = Some((false, "Local DNS cache cleared.".into()));
+            }
+            Message::InstallRootCa => {
+                let path = self.service.ca().cert_pem_path().to_path_buf();
+                match reno_platform::install_root_ca(&path) {
+                    Ok(report) => {
+                        let summary = report.summary.clone();
+                        let ok = report.installed_automatically;
+                        self.ca_install_report = Some(report);
+                        self.status_banner = Some((!ok, summary));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((true, e.to_string()));
+                    }
+                }
+            }
+            Message::OpenCertFolder => {
+                if let Err(e) = reno_platform::open_path_in_file_manager(&self.paths.certs_dir) {
+                    self.status_banner = Some((true, e.to_string()));
+                }
+            }
+            Message::NewBypassDomainChanged(s) => self.new_bypass_domain = s,
+            Message::AddBypassDomain => {
+                let norm = reno_engine::normalize_host(&self.new_bypass_domain);
+                if !norm.is_empty() && !self.config.proxy.https_bypass_domains.contains(&norm) {
+                    self.config.proxy.https_bypass_domains.push(norm);
+                    self.new_bypass_domain.clear();
+                    self.sync_config();
+                }
+            }
+            Message::RemoveBypassDomain(dom) => {
+                self.config.proxy.https_bypass_domains.retain(|d| d != &dom);
+                self.sync_config();
+            }
+
+            // Settings
+            Message::ToggleLaunchAtStartup(v) => match reno_platform::set_launch_at_startup(v) {
+                Ok(()) => {
+                    self.config.ui.launch_at_startup = v;
+                    self.save_config();
+                    self.status_banner = Some((
+                        false,
+                        if v {
+                            "Launch at OS startup enabled.".into()
+                        } else {
+                            "Launch at OS startup disabled.".into()
+                        },
+                    ));
+                }
+                Err(e) => self.status_banner = Some((true, e.to_string())),
+            },
+            Message::ToggleAutoSystemProxy(v) => {
+                self.config.proxy.auto_system_proxy = v;
+                self.save_config();
+            }
+            Message::OpenDataFolder => {
+                if let Err(e) = reno_platform::open_path_in_file_manager(&self.paths.data_dir) {
+                    self.status_banner = Some((true, e.to_string()));
+                }
+            }
+            Message::DismissBanner => {
+                self.status_banner = None;
+            }
+        }
+
+        Task::none()
+    }
+
+    fn refresh_log(&mut self) {
+        self.log_entries = self
+            .service
+            .telemetry()
+            .log
+            .query(self.log_filter, &self.log_search, 160);
+    }
+
+    fn save_config(&self) {
+        let _ = self.paths.save_config(&self.config);
+    }
+
+    fn sync_config(&self) {
+        self.service.update_config(self.config.clone());
+        self.save_config();
+    }
+
+    fn rebuild_engine_and_save(&mut self) {
+        let engine = build_engine_from_config(&self.paths, &mut self.config);
+        self.service.reload_engine(engine);
+        self.stats = self.service.telemetry().snapshot();
+        self.save_config();
+    }
+}
+
+pub fn build_engine_from_config(paths: &AppPaths, cfg: &mut AppConfig) -> Arc<FilterEngine> {
+    let mut builder = FilterEngineBuilder::new();
+    builder.add_allowlist(&cfg.allowlist);
+
+    for sub in &mut cfg.subscriptions {
+        if !sub.enabled {
+            continue;
+        }
+        if let Some(content) = FilterUpdater::load_cached(paths, sub) {
+            let count = builder.add_filter_list(&sub.name, &content);
+            sub.rule_count = count;
+        } else if sub.builtin {
+            let count = builder.add_filter_list(&sub.name, BUILTIN_STARTER_RULES);
+            sub.rule_count = count;
+        }
+    }
+
+    if !cfg.user_rules.trim().is_empty() {
+        builder.add_filter_list("User Rules", &cfg.user_rules);
+    }
+
+    Arc::new(builder.build())
+}
+
+async fn run_filter_updates(
+    paths: AppPaths,
+    mut subs: Vec<FilterSubscription>,
+) -> Vec<FilterUpdateResult> {
+    let Ok(updater) = FilterUpdater::new() else {
+        return subs
+            .into_iter()
+            .map(|s| FilterUpdateResult {
+                subscription_id: s.id,
+                rule_lines: s.rule_count,
+                bytes: 0,
+                error: Some("Failed to initialize HTTP client".into()),
+            })
+            .collect();
+    };
+
+    let mut out = Vec::with_capacity(subs.len());
+    for sub in &mut subs {
+        out.push(updater.update_subscription(&paths, sub).await);
+    }
+    out
+}
