@@ -5,7 +5,7 @@ mod state;
 mod theme;
 mod views;
 
-use iced::{Size, Subscription};
+use iced::{window, Size, Subscription};
 use reno_core::{AppPaths, TelemetryHub};
 use reno_proxy::ProtectionService;
 use reno_tls::CertAuthority;
@@ -29,24 +29,84 @@ fn main() -> anyhow::Result<()> {
         .title("RenoAdblock — Local Ad & Privacy Shield")
         .theme(RenoApp::theme)
         .subscription(subscription)
-        .window_size(Size::new(1180.0, 760.0))
-        .centered()
+        .window(window::Settings {
+            size: Size::new(1200.0, 780.0),
+            min_size: Some(Size::new(920.0, 620.0)),
+            position: window::Position::Centered,
+            exit_on_close_request: false,
+            icon: build_window_icon(),
+            ..window::Settings::default()
+        })
         .antialiasing(true)
         .run()
         .map_err(|e| anyhow::anyhow!("UI runtime error: {e}"))?;
 
-    // Cleanly restore system proxy if auto-enabled on exit
     let paths = AppPaths::discover();
     if let Ok(cfg) = paths.load_config()
-        && cfg.proxy.auto_system_proxy {
-            let _ = reno_platform::disable_system_proxy();
-        }
+        && cfg.proxy.auto_system_proxy
+    {
+        let _ = reno_platform::disable_system_proxy();
+    }
 
     Ok(())
 }
 
 fn subscription(_app: &RenoApp) -> Subscription<Message> {
-    iced::time::every(Duration::from_millis(800)).map(|_| Message::Tick)
+    Subscription::batch([
+        iced::time::every(Duration::from_millis(800)).map(|_| Message::Tick),
+        window::close_requests().map(Message::WindowCloseRequested),
+    ])
+}
+
+fn build_window_icon() -> Option<window::Icon> {
+    let size = 64i32;
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 - 31.5) / 26.0;
+            let ny = (y as f32 - 8.0) / 48.0;
+            let in_outer = if (0.0..=1.0).contains(&ny) {
+                let hw = if ny < 0.48 {
+                    0.94
+                } else {
+                    let t = (ny - 0.48) / 0.52;
+                    0.94 * (1.0 - t * t)
+                };
+                nx.abs() <= hw
+            } else {
+                false
+            };
+            let in_inner = if (0.11..=0.88).contains(&ny) {
+                let hw = if ny < 0.48 {
+                    0.70
+                } else {
+                    let t = (ny - 0.48) / 0.40;
+                    (0.70 * (1.0 - t * t)).max(0.0)
+                };
+                nx.abs() <= hw
+            } else {
+                false
+            };
+            let is_check = in_inner
+                && (((22..=30).contains(&x) && (y - (28 + (x - 22))).abs() <= 2)
+                    || ((30..=42).contains(&x) && (y - (36 - (x - 30))).abs() <= 2));
+            let (r, g, b, a) = if is_check {
+                (0x22, 0xC5, 0x5E, 0xFF)
+            } else if in_inner {
+                (0x0F, 0x17, 0x2A, 0xFF)
+            } else if in_outer {
+                (0x22, 0xC5, 0x5E, 0xFF)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let idx = ((y * size + x) * 4) as usize;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = a;
+        }
+    }
+    window::icon::from_rgba(rgba, size as u32, size as u32).ok()
 }
 
 fn run_headless() -> anyhow::Result<()> {
@@ -62,7 +122,7 @@ fn run_headless() -> anyhow::Result<()> {
         service.start_or_restart(&config);
 
         tracing::info!(
-            "RenoAdblock headless running — Proxy http://{}:{} | DNS udp://{}:{} | Press Ctrl+C to stop",
+            "RenoAdblock v1.0.0 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
             config.proxy.bind_addr,
             config.proxy.port,
             config.dns.bind_addr,

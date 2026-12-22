@@ -56,7 +56,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             .spacing(10)
             .align_y(Alignment::Center),
             text(format!(
-                "Proxy: {} ({})  •  DNS: {} ({})",
+                "Proxy: {} ({} • H1/H2 • br/zstd)  •  DNS: {} ({})",
                 app.service_status.proxy_addr,
                 if app.service_status.proxy_running {
                     tr(lang, "listening", "đang chạy")
@@ -156,19 +156,19 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             tr(lang, "Blocked Ads & Trackers", "Quảng cáo & Tracker đã chặn"),
             format_count(app.stats.blocked_requests),
             format!(
-                "{} DNS • {} CNAME",
-                app.stats.dns_blocked, app.stats.dns_cname_blocked
+                "{} surrogate • {} DNS • {} CNAME",
+                app.stats.redirected_requests, app.stats.dns_blocked, app.stats.dns_cname_blocked
             ),
             t.accent,
             mode,
             t
         ),
         kpi_card(
-            tr(lang, "Privacy Actions", "Bảo vệ quyền riêng tư"),
+            tr(lang, "Privacy & Cosmetic", "Riêng tư & Cosmetic"),
             format_count(app.stats.privacy_stripped + app.stats.cosmetic_injected),
             format!(
-                "{} stealth • {} cosmetic",
-                app.stats.privacy_stripped, app.stats.cosmetic_injected
+                "{} stealth • {} cosmetic • {} $replace",
+                app.stats.privacy_stripped, app.stats.cosmetic_injected, app.stats.body_replaced
             ),
             t.info,
             mode,

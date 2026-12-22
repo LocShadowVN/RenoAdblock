@@ -52,7 +52,7 @@ pub struct CertAuthority {
     cert_pem_path: PathBuf,
     cert_der_path: PathBuf,
     rng: SystemRandom,
-    leaf_cache: Mutex<LruCache<String, Arc<ServerConfig>>>,
+    leaf_cache: Mutex<LruCache<(String, bool), Arc<ServerConfig>>>,
 }
 
 impl CertAuthority {
@@ -175,9 +175,18 @@ impl CertAuthority {
         Ok((leaf_cert_der, leaf_pkcs8.as_ref().to_vec()))
     }
 
-    /// Returns a cached `rustls::ServerConfig` for TLS MITM termination on `host`.
+    /// Returns a cached `rustls::ServerConfig` for TLS MITM termination on `host` (HTTP/1.1).
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<ServerConfig>, TlsError> {
-        let key = host.trim().to_ascii_lowercase();
+        self.server_config_for_host_with_alpn(host, false)
+    }
+
+    /// Returns a cached `rustls::ServerConfig` supporting HTTP/2 (`h2`) + HTTP/1.1 ALPN when enabled.
+    pub fn server_config_for_host_with_alpn(
+        &self,
+        host: &str,
+        enable_h2: bool,
+    ) -> Result<Arc<ServerConfig>, TlsError> {
+        let key = (host.trim().to_ascii_lowercase(), enable_h2);
         {
             let mut cache = self.leaf_cache.lock();
             if let Some(cfg) = cache.get(&key) {
@@ -185,7 +194,7 @@ impl CertAuthority {
             }
         }
 
-        let (leaf_der, leaf_pkcs8) = self.issue_leaf_cert(&key)?;
+        let (leaf_der, leaf_pkcs8) = self.issue_leaf_cert(&key.0)?;
         let cert_chain = vec![
             CertificateDer::from(leaf_der),
             CertificateDer::from(self.ca_cert_der.clone()),
@@ -197,7 +206,11 @@ impl CertAuthority {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(cert_chain, private_key)?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = if enable_h2 {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        } else {
+            vec![b"http/1.1".to_vec()]
+        };
 
         let arc = Arc::new(config);
         self.leaf_cache.lock().put(key, Arc::clone(&arc));

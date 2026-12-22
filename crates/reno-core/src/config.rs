@@ -62,12 +62,20 @@ pub struct FilterSubscription {
     pub last_error: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub bind_addr: String,
     pub port: u16,
     pub https_filtering: bool,
     pub auto_system_proxy: bool,
+    #[serde(default = "default_true")]
+    pub http2_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_pinning_bypass: bool,
     pub https_bypass_domains: Vec<String>,
 }
 
@@ -78,6 +86,8 @@ impl Default for ProxyConfig {
             port: 8888,
             https_filtering: true,
             auto_system_proxy: false,
+            http2_enabled: true,
+            auto_pinning_bypass: true,
             https_bypass_domains: default_https_bypass_domains(),
         }
     }
@@ -188,7 +198,12 @@ pub struct StealthConfig {
     pub custom_user_agent: String,
     pub block_webrtc_leak: bool,
     pub cosmetic_filtering: bool,
+    #[serde(default = "default_true")]
+    pub extended_css: bool,
     pub block_beacons: bool,
+    /// Optional self-destructing first-party cookie cap in minutes (0 = disabled).
+    #[serde(default)]
+    pub cookie_ttl_minutes: u32,
 }
 
 impl Default for StealthConfig {
@@ -208,7 +223,9 @@ impl Default for StealthConfig {
                     .to_string(),
             block_webrtc_leak: true,
             cosmetic_filtering: true,
+            extended_css: true,
             block_beacons: true,
+            cookie_ttl_minutes: 0,
         }
     }
 }
@@ -218,6 +235,10 @@ pub struct UiConfig {
     pub theme: ThemeMode,
     pub language: Language,
     pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_filters: bool,
     pub auto_update_hours: u32,
 }
 
@@ -227,6 +248,8 @@ impl Default for UiConfig {
             theme: ThemeMode::Dark,
             language: Language::English,
             launch_at_startup: false,
+            minimize_to_tray: true,
+            auto_update_filters: true,
             auto_update_hours: 24,
         }
     }

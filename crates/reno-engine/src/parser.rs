@@ -1,6 +1,13 @@
 use crate::domain::normalize_host;
 use crate::types::{ResourceType, ScriptletCall};
 use regex::Regex;
+use std::sync::OnceLock;
+
+fn empty_match_regex() -> Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new("^$").expect("static regex"))
+        .clone()
+}
 
 #[derive(Debug, Clone)]
 pub enum PatternMatcher {
@@ -29,6 +36,12 @@ pub enum RemoveParamSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ReplaceSpec {
+    pub regex: Regex,
+    pub replacement: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct DomainConstraints {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -37,6 +50,28 @@ pub struct DomainConstraints {
 impl DomainConstraints {
     pub fn is_empty(&self) -> bool {
         self.include.is_empty() && self.exclude.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MethodConstraints {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl MethodConstraints {
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    pub fn matches(&self, method_lower: &str) -> bool {
+        if self.exclude.iter().any(|m| m == method_lower) {
+            return false;
+        }
+        if self.include.is_empty() {
+            return true;
+        }
+        self.include.iter().any(|m| m == method_lower)
     }
 }
 
@@ -61,8 +96,14 @@ pub struct NetworkRule {
     pub exclude_types: u16,
     pub party: PartyConstraint,
     pub domains: DomainConstraints,
+    pub denyallow: Vec<String>,
+    pub methods: MethodConstraints,
     pub important: bool,
     pub empty: bool,
+    pub redirect: Option<String>,
+    pub csp: Option<String>,
+    pub replace: Option<ReplaceSpec>,
+    pub responseheader: Option<String>,
     pub document_exception: bool,
     pub elemhide_exception: bool,
     pub generichide_exception: bool,
@@ -83,6 +124,7 @@ pub struct CosmeticRule {
 pub enum CosmeticKind {
     HideSelector(String),
     CssInjection(String),
+    Procedural(String),
     Scriptlet(ScriptletCall),
 }
 
@@ -103,7 +145,6 @@ pub fn parse_filter_line(raw_line: &str, filter_list: &str) -> Option<ParsedRule
         return None;
     }
 
-    // Standard comments (`# ...`) vs cosmetic rules (`##`, `#@#`, `#$#`, `#%#`, etc.)
     if line.starts_with('#')
         && !line.starts_with("##")
         && !line.starts_with("#@#")
@@ -111,11 +152,13 @@ pub fn parse_filter_line(raw_line: &str, filter_list: &str) -> Option<ParsedRule
         && !line.starts_with("#@$#")
         && !line.starts_with("#%#")
         && !line.starts_with("#@%#")
+        && !line.starts_with("#?#")
+        && !line.starts_with("#@?#")
     {
         return None;
     }
 
-    // 1. Hosts file format: `0.0.0.0 ads.example.com` or `127.0.0.1 tracker.net`
+    // 1. Hosts file format
     if let Some(domain) = parse_hosts_line(line) {
         return Some(ParsedRule::PureDomainBlock {
             domain,
@@ -124,12 +167,12 @@ pub fn parse_filter_line(raw_line: &str, filter_list: &str) -> Option<ParsedRule
         });
     }
 
-    // 2. Cosmetic / CSS injection / Scriptlet rules
+    // 2. Cosmetic / ExtendedCSS / Procedural / Scriptlet rules
     if let Some(cosmetic) = try_parse_cosmetic(line, filter_list) {
         return Some(ParsedRule::Cosmetic(cosmetic));
     }
 
-    // 3. Plain domain line (OISD / domain list style, e.g. `ads.example.com`)
+    // 3. Plain domain line (OISD style)
     if is_plain_domain(line) {
         return Some(ParsedRule::PureDomainBlock {
             domain: normalize_host(line),
@@ -138,7 +181,7 @@ pub fn parse_filter_line(raw_line: &str, filter_list: &str) -> Option<ParsedRule
         });
     }
 
-    // 4. Network rule (ABP / EasyList / EasyPrivacy / AdGuard)
+    // 4. Network / Response modifier rule (ABP / EasyList / EasyPrivacy / AdGuard)
     parse_network_rule(line, filter_list)
 }
 
@@ -169,9 +212,16 @@ fn parse_hosts_line(line: &str) -> Option<String> {
 }
 
 fn is_plain_domain(line: &str) -> bool {
-    if !line.contains('.') || line.contains('/') || line.contains('$') || line.contains('*')
-        || line.contains('|') || line.contains('^') || line.contains('#') || line.contains(' ')
-        || line.contains('@') || line.contains(':')
+    if !line.contains('.')
+        || line.contains('/')
+        || line.contains('$')
+        || line.contains('*')
+        || line.contains('|')
+        || line.contains('^')
+        || line.contains('#')
+        || line.contains(' ')
+        || line.contains('@')
+        || line.contains(':')
     {
         return false;
     }
@@ -190,25 +240,33 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
-    // Check longer markers first so `#@#` isn't misread as `##`
+    // Markers: 0=hide/procedural, 1=css injection, 2=scriptlet, 3=AdGuard ExtendedCSS (#?#)
     let markers: &[(&str, bool, u8)] = &[
         ("#@$#", true, 1),
         ("#@%#", true, 2),
+        ("#@?#", true, 3),
         ("#@#", true, 0),
         ("#$#", false, 1),
         ("#%#", false, 2),
+        ("#?#", false, 3),
         ("##", false, 0),
     ];
 
-    // Cosmetic markers only appear when preceded by empty string or valid domain list (no `/`, no `?`, no `|`)
     let mut best: Option<(usize, &str, bool, u8)> = None;
     for &(marker, is_exc, kind_tag) in markers {
         if let Some(pos) = line.find(marker) {
             let prefix = &line[..pos];
-            if prefix.contains('/') || prefix.contains('?') || prefix.contains('|') || prefix.contains(' ') {
+            if prefix.contains('/')
+                || prefix.contains('?')
+                || prefix.contains('|')
+                || prefix.contains(' ')
+            {
                 continue;
             }
-            if best.map(|b| pos < b.0 || (pos == b.0 && marker.len() > b.1.len())).unwrap_or(true) {
+            if best
+                .map(|b| pos < b.0 || (pos == b.0 && marker.len() > b.1.len()))
+                .unwrap_or(true)
+            {
                 best = Some((pos, marker, is_exc, kind_tag));
             }
         }
@@ -225,24 +283,13 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
 
     let kind = match kind_tag {
         0 => {
-            // Check uBO scriptlet syntax: `##+js(name, arg1, ...)`
             if let Some(inner) = body.strip_prefix("+js(").and_then(|s| s.strip_suffix(')')) {
                 let call = parse_ubo_scriptlet(inner)?;
                 CosmeticKind::Scriptlet(call)
-            } else if body.contains(":has(")
-                || body.contains(":has-text(")
-                || body.contains(":xpath(")
-                || body.contains(":upward(")
-                || body.contains(":remove(")
-                || body.contains(":style(")
-            {
-                // Skip non-standard procedural CSS extensions that browsers reject inside <style>
-                // (except :style(...) which we convert to CSS injection!)
-                if let Some((sel, style_body)) = parse_ubo_style_modifier(body) {
-                    CosmeticKind::CssInjection(format!("{sel} {{ {style_body} }}"))
-                } else {
-                    return None;
-                }
+            } else if let Some((sel, style_body)) = parse_ubo_style_modifier(body) {
+                CosmeticKind::CssInjection(format!("{sel} {{ {style_body} }}"))
+            } else if is_procedural_selector(body) {
+                CosmeticKind::Procedural(body.to_string())
             } else {
                 CosmeticKind::HideSelector(body.to_string())
             }
@@ -252,6 +299,7 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
             let call = parse_adguard_scriptlet(body)?;
             CosmeticKind::Scriptlet(call)
         }
+        3 => CosmeticKind::Procedural(body.to_string()),
         _ => return None,
     };
 
@@ -264,6 +312,17 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
     })
 }
 
+fn is_procedural_selector(body: &str) -> bool {
+    body.contains(":has-text(")
+        || body.contains(":contains(")
+        || body.contains(":-abp-contains(")
+        || body.contains(":-abp-has(")
+        || body.contains(":upward(")
+        || body.contains(":xpath(")
+        || body.contains(":matches-css(")
+        || body.contains(":remove()")
+}
+
 fn parse_ubo_style_modifier(body: &str) -> Option<(String, String)> {
     let idx = body.find(":style(")?;
     if !body.ends_with(')') {
@@ -271,19 +330,24 @@ fn parse_ubo_style_modifier(body: &str) -> Option<(String, String)> {
     }
     let selector = body[..idx].trim();
     let style = body[idx + 7..body.len() - 1].trim();
-    if selector.is_empty() || style.is_empty() {
+    if selector.is_empty() || style.is_empty() || is_procedural_selector(selector) {
         return None;
     }
     Some((selector.to_string(), style.to_string()))
 }
 
 fn parse_ubo_scriptlet(inner: &str) -> Option<ScriptletCall> {
-    let mut parts = inner.split(',').map(|s| s.trim().trim_matches('\'').trim_matches('"'));
+    let mut parts = inner
+        .split(',')
+        .map(|s| s.trim().trim_matches('\'').trim_matches('"'));
     let raw_name = parts.next()?.trim();
     if raw_name.is_empty() {
         return None;
     }
-    let name = raw_name.strip_suffix(".js").unwrap_or(raw_name).to_ascii_lowercase();
+    let name = raw_name
+        .strip_suffix(".js")
+        .unwrap_or(raw_name)
+        .to_ascii_lowercase();
     let args = parts.map(|s| s.to_string()).collect();
     Some(ScriptletCall { name, args })
 }
@@ -344,10 +408,16 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
         include: Vec::new(),
         exclude: Vec::new(),
     };
+    let mut denyallow: Vec<String> = Vec::new();
+    let mut methods = MethodConstraints::default();
     let mut important = false;
     let mut match_case = false;
     let mut is_badfilter = false;
     let mut empty = false;
+    let mut redirect: Option<String> = None;
+    let mut csp: Option<String> = None;
+    let mut replace: Option<ReplaceSpec> = None;
+    let mut responseheader: Option<String> = None;
     let mut document_exception = false;
     let mut elemhide_exception = false;
     let mut generichide_exception = false;
@@ -369,6 +439,25 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
                 domains = parse_domain_list(val, '|');
                 continue;
             }
+            if let Some(val) = opt.strip_prefix("denyallow=") {
+                denyallow = val
+                    .split('|')
+                    .map(normalize_host)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                continue;
+            }
+            if let Some(val) = opt.strip_prefix("method=") {
+                for m in val.split('|') {
+                    let m = m.trim().to_ascii_lowercase();
+                    if let Some(neg) = m.strip_prefix('~') {
+                        methods.exclude.push(neg.to_string());
+                    } else if !m.is_empty() {
+                        methods.include.push(m);
+                    }
+                }
+                continue;
+            }
             if let Some(val) = opt
                 .strip_prefix("removeparam=")
                 .or_else(|| opt.strip_prefix("queryprune="))
@@ -378,6 +467,38 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
             }
             if lower == "removeparam" || lower == "queryprune" {
                 removeparam = Some(RemoveParamSpec::All);
+                continue;
+            }
+            if let Some(val) = opt
+                .strip_prefix("redirect=")
+                .or_else(|| opt.strip_prefix("redirect-rule="))
+            {
+                let v = val.trim();
+                if !v.is_empty() {
+                    redirect = Some(v.to_string());
+                }
+                continue;
+            }
+            if let Some(val) = opt.strip_prefix("csp=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    csp = Some(v.to_string());
+                }
+                continue;
+            }
+            if let Some(val) = opt.strip_prefix("replace=") {
+                if let Some(spec) = parse_replace_spec(val) {
+                    replace = Some(spec);
+                } else if !is_exception {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(val) = opt.strip_prefix("responseheader=") {
+                let v = val.trim().to_ascii_lowercase();
+                if !v.is_empty() {
+                    responseheader = Some(v);
+                }
                 continue;
             }
             match lower.as_str() {
@@ -411,29 +532,26 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
                     }
                 }
                 "popup" | "popunder" => include_types |= ResourceType::Document.bit(),
-                "csp" | "redirect" | "redirect-rule" | "replace" | "permissions" => {
-                    // Unsupported advanced rewrite option without `=`: skip blocking rule safely
-                    if !is_exception {
+                "csp" | "replace" | "redirect" | "redirect-rule" => {
+                    if is_exception {
+                        if lower == "csp" {
+                            csp = Some(String::new());
+                        } else if lower == "replace" {
+                            // `@@||site^$replace` disables replace rules on site
+                            replace = Some(ReplaceSpec {
+                                regex: empty_match_regex(),
+                                replacement: String::new(),
+                            });
+                        }
+                    } else {
                         return None;
                     }
                 }
                 _ => {
-                    // Skip rules with unsupported key=value rewrite options (e.g. $csp=..., $replace=...)
-                    if lower.starts_with("csp=")
-                        || lower.starts_with("replace=")
-                        || lower.starts_with("permissions=")
-                        || lower.starts_with("header=")
-                        || lower.starts_with("responseheader=")
-                        || lower.starts_with("denyallow=")
-                    {
+                    if lower.starts_with("permissions=") || lower.starts_with("header=") {
                         if !is_exception {
                             return None;
                         }
-                        continue;
-                    }
-                    if lower.starts_with("redirect=") || lower.starts_with("redirect-rule=") {
-                        // Treat redirect ad rules as clean empty/block rules!
-                        empty = true;
                         continue;
                     }
                     if let Some(neg) = lower.strip_prefix('~') {
@@ -448,7 +566,12 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
         }
     }
 
-    if pattern_trimmed.is_empty() && removeparam.is_none() {
+    if pattern_trimmed.is_empty()
+        && removeparam.is_none()
+        && csp.is_none()
+        && replace.is_none()
+        && responseheader.is_none()
+    {
         return None;
     }
 
@@ -470,8 +593,6 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
     }
 
     let (matcher, anchor_domain, index_token) = compile_pattern(pattern_trimmed, match_case)?;
-
-    // Canonical key strips `,badfilter` so $badfilter cancels the target rule accurately
     let canonical_key = canonicalize_rule_key(body);
 
     Some(ParsedRule::Network(Box::new(NetworkRule {
@@ -487,14 +608,76 @@ fn parse_network_rule(line: &str, filter_list: &str) -> Option<ParsedRule> {
         exclude_types,
         party,
         domains,
+        denyallow,
+        methods,
         important,
         empty,
+        redirect,
+        csp,
+        replace,
+        responseheader,
         document_exception,
         elemhide_exception,
         generichide_exception,
         stealth_exception,
         removeparam,
     })))
+}
+
+/// Parses AdGuard `$replace=/regex/replacement/flags` syntax (handling escaped `\/` and `\$`).
+fn parse_replace_spec(val: &str) -> Option<ReplaceSpec> {
+    let trimmed = val.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in trimmed[1..].chars() {
+        if escaped {
+            if ch == '/' || ch == '$' {
+                cur.push(ch);
+            } else {
+                cur.push('\\');
+                cur.push(ch);
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '/' && parts.len() < 2 {
+            parts.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
+    }
+    parts.push(cur);
+    if parts.len() < 2 {
+        return None;
+    }
+    let pat = &parts[0];
+    let replacement = parts[1].clone();
+    let flags = parts.get(2).map(|s| s.as_str()).unwrap_or("");
+    let mut prefix = String::new();
+    if flags.contains('i') {
+        prefix.push('i');
+    }
+    if flags.contains('m') {
+        prefix.push('m');
+    }
+    if flags.contains('s') {
+        prefix.push('s');
+    }
+    let expr = if prefix.is_empty() {
+        pat.to_string()
+    } else {
+        format!("(?{prefix}){pat}")
+    };
+    let regex = Regex::new(&expr).ok()?;
+    Some(ReplaceSpec { regex, replacement })
 }
 
 fn canonicalize_rule_key(body: &str) -> String {
@@ -516,7 +699,7 @@ fn canonicalize_rule_key(body: &str) -> String {
 }
 
 fn split_pattern_and_options(body: &str) -> (&str, Option<&str>) {
-    // Regex patterns `/.../` can contain `$` anchors inside the slashes; search after the closing `/`
+    // Regex patterns `/.../` can contain `$` anchors inside the slashes
     if body.starts_with('/') {
         let mut escaped = false;
         for (idx, ch) in body.char_indices().skip(1) {
@@ -539,39 +722,72 @@ fn split_pattern_and_options(body: &str) -> (&str, Option<&str>) {
         return (body, None);
     }
 
-    if let Some(pos) = body.rfind('$') {
-        let opts = &body[pos + 1..];
-        if !opts.is_empty() && !opts.contains(' ') {
-            return (&body[..pos], Some(opts));
+    // Handle `$csp=...` and `$replace=...` which may contain spaces or `$` inside regex/replacement!
+    let bytes = body.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'$' {
+            // Skip escaped `\$`
+            if idx > 0 && bytes[idx - 1] == b'\\' {
+                continue;
+            }
+            let opts = &body[idx + 1..];
+            if !opts.is_empty()
+                && (opts.contains("csp=")
+                    || opts.contains("replace=")
+                    || opts.contains("removeparam=")
+                    || opts.contains("redirect=")
+                    || opts.contains("redirect-rule=")
+                    || opts.contains("responseheader=")
+                    || opts.contains("domain=")
+                    || opts.contains("denyallow=")
+                    || opts.contains("method=")
+                    || !opts.contains(' '))
+            {
+                return (&body[..idx], Some(opts));
+            }
         }
     }
     (body, None)
 }
 
-/// Splits comma-separated options while respecting `/regex,with,commas/` inside `removeparam=/.../`.
+/// Splits comma-separated options while respecting `/regex,with,commas/` inside `removeparam=` / `replace=`.
 fn split_options(opts: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut start = 0;
-    let mut in_regex = false;
+    let mut slash_depth = 0usize;
+    let mut in_replace = false;
     let mut escaped = false;
     let bytes = opts.as_bytes();
+
     for i in 0..bytes.len() {
+        if opts[start..].starts_with("replace=") {
+            in_replace = true;
+        }
         let b = bytes[i];
         if escaped {
             escaped = false;
             continue;
         }
-        if b == b'\\' && in_regex {
+        if b == b'\\' && (slash_depth > 0 || in_replace) {
             escaped = true;
             continue;
         }
         if b == b'/' {
-            in_regex = !in_regex;
+            slash_depth += 1;
             continue;
         }
-        if b == b',' && !in_regex {
-            result.push(&opts[start..i]);
-            start = i + 1;
+        if b == b',' {
+            let inside_regex = if in_replace {
+                slash_depth > 0 && slash_depth < 3
+            } else {
+                slash_depth % 2 == 1
+            };
+            if !inside_regex {
+                result.push(&opts[start..i]);
+                start = i + 1;
+                slash_depth = 0;
+                in_replace = false;
+            }
         }
     }
     if start <= opts.len() {
@@ -610,18 +826,19 @@ fn parse_removeparam(val: &str) -> Option<RemoveParamSpec> {
     }
     if v.starts_with('/') && v.len() > 2 {
         if let Some(end) = v.rfind('/')
-            && end > 0 {
-                let expr = &v[1..end];
-                let flags = &v[end + 1..];
-                let full_expr = if flags.contains('i') {
-                    format!("(?i){expr}")
-                } else {
-                    expr.to_string()
-                };
-                if let Ok(re) = Regex::new(&full_expr) {
-                    return Some(RemoveParamSpec::Regex(re));
-                }
+            && end > 0
+        {
+            let expr = &v[1..end];
+            let flags = &v[end + 1..];
+            let full_expr = if flags.contains('i') {
+                format!("(?i){expr}")
+            } else {
+                expr.to_string()
+            };
+            if let Ok(re) = Regex::new(&full_expr) {
+                return Some(RemoveParamSpec::Regex(re));
             }
+        }
         return None;
     }
     if let Some(neg) = v.strip_prefix('~') {
@@ -646,7 +863,6 @@ fn compile_pattern(
         ));
     }
 
-    // Regex rule `/.../`
     if pattern.starts_with('/') && pattern.ends_with('/') && pattern.len() > 2 {
         let inner = &pattern[1..pattern.len() - 1];
         let expr = if match_case {
@@ -658,9 +874,7 @@ fn compile_pattern(
         return Some((PatternMatcher::Regex(re), None, None));
     }
 
-    // Domain anchor `||...`
     if let Some(rest) = pattern.strip_prefix("||") {
-        // Extract domain prefix up to `/`, `^`, `*`, `?`, `:`
         let end_idx = rest
             .find(['/', '^', '*', '?', ':', '|'])
             .unwrap_or(rest.len());
@@ -689,7 +903,6 @@ fn compile_pattern(
         }
     }
 
-    // URL start anchor `|http...`
     if let Some(rest) = pattern.strip_prefix('|') {
         let norm = if match_case {
             rest.to_string()
@@ -723,8 +936,6 @@ fn compile_pattern(
     ))
 }
 
-/// Extracts the most selective alphanumeric token (`>= 3` chars, excluding ultra-common scheme words)
-/// for fast inverted-index rule filtering.
 pub fn extract_best_token(pattern: &str) -> Option<String> {
     let mut best: Option<&str> = None;
     for piece in pattern.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -742,8 +953,6 @@ pub fn extract_best_token(pattern: &str) -> Option<String> {
     best.map(|s| s.to_ascii_lowercase())
 }
 
-/// Matches an ABP wildcard pattern (`*` matches anything, `^` matches separator or end-of-string,
-/// trailing `|` matches end-of-string).
 pub fn abp_wildcard_match(pattern: &str, text: &str, anchored_start: bool) -> bool {
     let (pattern, anchored_end) = match pattern.strip_suffix('|') {
         Some(p) => (p, true),
@@ -806,12 +1015,13 @@ fn match_from(p: &[u8], t: &[u8], anchored_end: bool) -> bool {
         }
 
         if let Some(sp) = star_p
-            && star_t < t.len() {
-                star_t += 1;
-                ti = star_t;
-                pi = sp + 1;
-                continue;
-            }
+            && star_t < t.len()
+        {
+            star_t += 1;
+            ti = star_t;
+            pi = sp + 1;
+            continue;
+        }
         return false;
     }
 

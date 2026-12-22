@@ -18,10 +18,14 @@ pub struct TrafficBucket {
 pub struct StatsSnapshot {
     pub total_requests: u64,
     pub blocked_requests: u64,
+    pub redirected_requests: u64,
     pub privacy_stripped: u64,
     pub cosmetic_injected: u64,
+    pub csp_injected: u64,
+    pub body_replaced: u64,
     pub dns_blocked: u64,
     pub dns_cname_blocked: u64,
+    pub pinning_bypassed: u64,
     pub estimated_bytes_saved: u64,
     pub active_rules: usize,
     pub active_cosmetic_rules: usize,
@@ -32,10 +36,14 @@ pub struct StatsSnapshot {
 struct InnerStats {
     total_requests: u64,
     blocked_requests: u64,
+    redirected_requests: u64,
     privacy_stripped: u64,
     cosmetic_injected: u64,
+    csp_injected: u64,
+    body_replaced: u64,
     dns_blocked: u64,
     dns_cname_blocked: u64,
+    pinning_bypassed: u64,
     estimated_bytes_saved: u64,
     active_rules: usize,
     active_cosmetic_rules: usize,
@@ -48,10 +56,14 @@ impl Default for InnerStats {
         Self {
             total_requests: 0,
             blocked_requests: 0,
+            redirected_requests: 0,
             privacy_stripped: 0,
             cosmetic_injected: 0,
+            csp_injected: 0,
+            body_replaced: 0,
             dns_blocked: 0,
             dns_cname_blocked: 0,
+            pinning_bypassed: 0,
             estimated_bytes_saved: 0,
             active_rules: 0,
             active_cosmetic_rules: 0,
@@ -91,6 +103,12 @@ impl TelemetryHub {
                     s.estimated_bytes_saved += entry.saved_bytes;
                     *s.top_blocked.entry(entry.host.clone()).or_insert(0) += 1;
                 }
+                FilterAction::Redirected => {
+                    s.blocked_requests += 1;
+                    s.redirected_requests += 1;
+                    s.estimated_bytes_saved += entry.saved_bytes;
+                    *s.top_blocked.entry(entry.host.clone()).or_insert(0) += 1;
+                }
                 FilterAction::DnsBlocked => {
                     s.blocked_requests += 1;
                     s.dns_blocked += 1;
@@ -105,6 +123,17 @@ impl TelemetryHub {
                 }
                 FilterAction::CosmeticInjected => {
                     s.cosmetic_injected += 1;
+                }
+                FilterAction::CspInjected => {
+                    s.csp_injected += 1;
+                    s.privacy_stripped += 1;
+                }
+                FilterAction::BodyReplaced => {
+                    s.body_replaced += 1;
+                    s.cosmetic_injected += 1;
+                }
+                FilterAction::PinningBypassed => {
+                    s.pinning_bypassed += 1;
                 }
                 FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed => {}
             }
@@ -137,11 +166,17 @@ impl TelemetryHub {
 
     fn bump_bucket(bucket: &mut TrafficBucket, action: FilterAction) {
         match action {
-            FilterAction::Blocked | FilterAction::DnsBlocked => bucket.blocked += 1,
-            FilterAction::Modified | FilterAction::CosmeticInjected => bucket.modified += 1,
-            FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed => {
-                bucket.allowed += 1
+            FilterAction::Blocked | FilterAction::DnsBlocked | FilterAction::Redirected => {
+                bucket.blocked += 1
             }
+            FilterAction::Modified
+            | FilterAction::CosmeticInjected
+            | FilterAction::CspInjected
+            | FilterAction::BodyReplaced => bucket.modified += 1,
+            FilterAction::Allowed
+            | FilterAction::DnsAllowed
+            | FilterAction::Bypassed
+            | FilterAction::PinningBypassed => bucket.allowed += 1,
         }
     }
 
@@ -177,10 +212,14 @@ impl TelemetryHub {
         StatsSnapshot {
             total_requests: s.total_requests,
             blocked_requests: s.blocked_requests,
+            redirected_requests: s.redirected_requests,
             privacy_stripped: s.privacy_stripped,
             cosmetic_injected: s.cosmetic_injected,
+            csp_injected: s.csp_injected,
+            body_replaced: s.body_replaced,
             dns_blocked: s.dns_blocked,
             dns_cname_blocked: s.dns_cname_blocked,
+            pinning_bypassed: s.pinning_bypassed,
             estimated_bytes_saved: s.estimated_bytes_saved,
             active_rules: s.active_rules,
             active_cosmetic_rules: s.active_cosmetic_rules,
@@ -193,10 +232,14 @@ impl TelemetryHub {
         let mut s = self.stats.write();
         s.total_requests = 0;
         s.blocked_requests = 0;
+        s.redirected_requests = 0;
         s.privacy_stripped = 0;
         s.cosmetic_injected = 0;
+        s.csp_injected = 0;
+        s.body_replaced = 0;
         s.dns_blocked = 0;
         s.dns_cname_blocked = 0;
+        s.pinning_bypassed = 0;
         s.estimated_bytes_saved = 0;
         s.top_blocked.clear();
         s.buckets.clear();

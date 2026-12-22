@@ -106,8 +106,10 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
         for entry in app.log_entries.iter().take(80) {
             let (badge_bg, badge_fg) = match entry.action {
                 FilterAction::Blocked | FilterAction::DnsBlocked => (t.danger_soft, t.danger),
-                FilterAction::Modified => (t.warning_soft, t.warning),
-                FilterAction::CosmeticInjected => (t.info_soft, t.info),
+                FilterAction::Redirected => (t.warning_soft, t.warning),
+                FilterAction::Modified | FilterAction::CspInjected => (t.warning_soft, t.warning),
+                FilterAction::CosmeticInjected | FilterAction::BodyReplaced => (t.info_soft, t.info),
+                FilterAction::PinningBypassed => (t.warning_soft, t.warning),
                 FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed => {
                     (t.accent_soft, t.accent)
                 }

@@ -138,14 +138,24 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             Message::ToggleStealthWebRtc,
         ),
         (
-            tr(lang, "Cosmetic Element Hiding & Scriptlets", "Ẩn phần tử quảng cáo (Cosmetic)"),
+            tr(lang, "Cosmetic Element Hiding & 30+ Scriptlets", "Ẩn phần tử (Cosmetic) & 30+ Scriptlets"),
             tr(
                 lang,
-                "Injects EasyList/AdGuard CSS selectors and anti-adblock scriptlets directly into HTML pages.",
-                "Tiêm CSS ẩn khung quảng cáo và scriptlet chống anti-adblock trực tiếp vào trang HTML."
+                "Injects EasyList/AdGuard CSS selectors and anti-adblock scriptlets (json-prune, aopr, set-constant) into HTML.",
+                "Tiêm CSS ẩn khung quảng cáo và 30+ scriptlet chống anti-adblock (json-prune, aopr, set-constant) vào HTML."
             ),
             st.cosmetic_filtering,
             Message::ToggleStealthCosmetic,
+        ),
+        (
+            tr(lang, "Procedural ExtendedCSS (:has-text, :upward)", "ExtendedCSS động (:has-text, :upward)"),
+            tr(
+                lang,
+                "Runs a lightweight MutationObserver runtime to hide dynamic Sponsored posts on SPAs (YouTube, social feeds).",
+                "Chạy bộ lọc DOM động nhẹ giúp ẩn bài tài trợ/quảng cáo tự sinh trên các trang SPA (YouTube, mạng xã hội)."
+            ),
+            st.extended_css,
+            Message::ToggleStealthExtendedCss,
         ),
         (
             tr(lang, "Block Ping & Beacon Telemetry", "Chặn Ping & Beacon"),
@@ -222,8 +232,53 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::card_style(mode));
 
-    column![header, master_card, grid, ua_card]
+    // Self-Destructing First-Party Cookies TTL card (AdGuard Stealth Mode feature)
+    let cookie_ttl_card = container(
+        row![
+            column![
+                text(tr(lang, "Self-Destructing First-Party Cookies", "Tự hủy Cookie bên thứ nhất (TTL)"))
+                    .size(14)
+                    .color(t.fg),
+                text(tr(
+                    lang,
+                    "Caps first-party Set-Cookie Max-Age so persistent tracking cookies expire automatically.",
+                    "Giới hạn thời gian sống của cookie bên thứ nhất để tự động xóa dấu vết theo dõi lâu dài."
+                ))
+                .size(12)
+                .color(t.fg_muted),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            row![
+                ttl_btn(tr(lang, "Off", "Tắt"), 0, st.cookie_ttl_minutes, mode),
+                ttl_btn("30m", 30, st.cookie_ttl_minutes, mode),
+                ttl_btn("1h", 60, st.cookie_ttl_minutes, mode),
+                ttl_btn("24h", 1440, st.cookie_ttl_minutes, mode),
+            ]
+            .spacing(6),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(theme::card_style(mode));
+
+    column![header, master_card, grid, cookie_ttl_card, ua_card]
         .spacing(16)
         .width(Length::Fill)
+        .into()
+}
+
+fn ttl_btn<'a>(
+    label: &'a str,
+    mins: u32,
+    current: u32,
+    mode: reno_core::ThemeMode,
+) -> Element<'a, Message> {
+    iced::widget::button(text(label).size(12))
+        .padding([6, 12])
+        .style(theme::ghost_button_style(mode, current == mins))
+        .on_press(Message::SetCookieTtl(mins))
         .into()
 }

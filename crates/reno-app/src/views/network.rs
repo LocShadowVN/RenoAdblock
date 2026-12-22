@@ -97,13 +97,13 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             rule::horizontal(1).style(theme::divider_style(mode)),
             row![
                 column![
-                    text(tr(lang, "HTTPS Deep Filtering (MITM + Cosmetic Injection)", "Lọc sâu HTTPS (MITM + Ẩn phần tử Cosmetic)"))
+                    text(tr(lang, "HTTPS Deep Filtering (MITM + Brotli/Zstd + Cosmetic)", "Lọc sâu HTTPS (MITM + Brotli/Zstd + Cosmetic)"))
                         .size(14)
                         .color(t.fg),
                     text(tr(
                         lang,
-                        "Inspects HTTPS paths, strips $removeparam trackers, applies Stealth Mode, and injects CSS/scriptlets. Requires trusting the local Root CA below.",
-                        "Quét sâu đường dẫn HTTPS, xóa tham số theo dõi, bật Stealth Mode và tiêm CSS/scriptlet. Cần tin cậy Root CA bên dưới."
+                        "Inspects HTTPS paths, serves $redirect surrogates, applies $csp/$replace, Stealth Mode, and injects CSS/scriptlets.",
+                        "Quét sâu HTTPS, trả surrogate $redirect, chạy $csp/$replace, Stealth Mode và tiêm CSS/scriptlet (hỗ trợ gzip/br/zstd)."
                     ))
                     .size(12)
                     .color(t.fg_muted),
@@ -114,6 +114,48 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .size(22.0)
                     .style(theme::toggler_style(mode))
                     .on_toggle(Message::ToggleHttpsFiltering),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text(tr(lang, "HTTP/2 Support (ALPN h2)", "Hỗ trợ HTTP/2 (ALPN h2)"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Negotiates HTTP/2 on both browser-facing MITM and upstream connections for maximum speed.",
+                        "Đàm phán HTTP/2 trên cả kết nối trình duyệt và máy chủ đích để tăng tốc tải trang."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(app.config.proxy.http2_enabled)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleHttp2),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text(tr(lang, "Auto-Learn Cert-Pinning Bypass", "Tự nhận diện ứng dụng Cert-Pinning"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Automatically bypasses TLS inspection for apps that reject custom CAs (banking, Discord, Steam, etc.) on retry.",
+                        "Tự động bỏ qua giải mã TLS khi ứng dụng từ chối CA riêng (ngân hàng, Discord, Steam...) để không làm lỗi app."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(app.config.proxy.auto_pinning_bypass)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleAutoPinningBypass),
             ]
             .align_y(Alignment::Center),
             container(
@@ -145,8 +187,8 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .color(t.fg),
                 text(tr(
                     lang,
-                    "Generated uniquely on your machine and never leaves this device. Install once for seamless HTTPS filtering.",
-                    "Được tạo duy nhất trên máy của bạn và không bao giờ gửi ra ngoài. Cài một lần để lọc HTTPS mượt mà."
+                    "Generated uniquely on your machine. Auto-installs into OS trust store, Chrome/Brave NSS, and Firefox profiles/policies.",
+                    "Tạo duy nhất trên máy bạn. Tự cài vào kho tin cậy OS, Chrome/Brave NSS và tất cả hồ sơ Firefox."
                 ))
                 .size(12)
                 .color(t.fg_muted),
@@ -338,6 +380,30 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             .width(Length::Fill)
             .style(theme::inset_panel_style(mode)),
         );
+    }
+
+    if !app.auto_bypassed_domains.is_empty() {
+        bypass_col = bypass_col.push(rule::horizontal(1).style(theme::divider_style(mode)));
+        bypass_col = bypass_col.push(
+            row![
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "Auto-Learned Cert-Pinned Hosts", "Tên miền Cert-Pinning tự nhận diện"),
+                    app.auto_bypassed_domains.len()
+                ))
+                .size(12)
+                .color(t.warning),
+                space::horizontal(),
+                button(text(tr(lang, "Clear", "Xóa")).size(11))
+                    .padding([3, 8])
+                    .style(theme::ghost_button_style(mode, false))
+                    .on_press(Message::ClearAutoBypassed),
+            ]
+            .align_y(Alignment::Center),
+        );
+        for dom in app.auto_bypassed_domains.iter().take(6) {
+            bypass_col = bypass_col.push(text(format!("• {dom}")).size(11).color(t.fg_muted));
+        }
     }
 
     let bypass_card = container(bypass_col)

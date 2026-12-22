@@ -1,3 +1,9 @@
+pub mod firefox_ca;
+pub mod tray;
+
+pub use firefox_ca::{install_firefox_root_ca, FirefoxCaStatus};
+pub use tray::{TrayCommand, TrayHandle};
+
 use std::path::Path;
 use thiserror::Error;
 
@@ -348,16 +354,29 @@ fn install_ca_linux(cert_pem_path: &Path) -> Result<CaInstallReport, PlatformErr
             );
             if ok {
                 installed = true;
-                notes.push("Installed into Chromium/Chrome NSS trust store (~/.pki/nssdb).");
+                notes.push("Installed into Chromium/Chrome NSS trust store (~/.pki/nssdb).".to_string());
             }
         }
+    }
+
+    // 2. Automatic Firefox / LibreWolf profiles + Enterprise Policies
+    let ff = firefox_ca::install_firefox_root_ca(cert_pem_path);
+    if ff.profiles_installed > 0 {
+        installed = true;
+        notes.push(format!(
+            "Installed into {} Firefox profile(s) automatically.",
+            ff.profiles_installed
+        ));
+    }
+    if ff.policies_written {
+        installed = true;
+        notes.push("Configured Firefox Enterprise Policies (policies.json).".to_string());
     }
 
     let cert_disp = cert_pem_path.display();
     let manual = format!(
         "System-wide Linux trust (Debian/Ubuntu):\n  sudo cp \"{cert_disp}\" /usr/local/share/ca-certificates/renoadblock-root-ca.crt && sudo update-ca-certificates\n\
-         Fedora/Arch:\n  sudo cp \"{cert_disp}\" /etc/ca-certificates/trust-source/anchors/ && sudo trust extract-compat\n\
-         Firefox: Settings -> Privacy & Security -> Certificates -> View Certificates -> Authorities -> Import."
+         Fedora/Arch:\n  sudo cp \"{cert_disp}\" /etc/ca-certificates/trust-source/anchors/ && sudo trust extract-compat"
     );
 
     let summary = if installed {
@@ -459,18 +478,26 @@ fn install_ca_macos(cert_pem_path: &Path) -> Result<CaInstallReport, PlatformErr
             &cert_pem_path.to_string_lossy(),
         ])
         .output()?;
-    let installed = output.status.success();
-    let summary = if installed {
-        "Installed RenoAdblock Root CA into your macOS login keychain.".to_string()
+    let ff = firefox_ca::install_firefox_root_ca(cert_pem_path);
+    let installed = output.status.success() || ff.profiles_installed > 0 || ff.policies_written;
+    let mut parts = Vec::new();
+    if output.status.success() {
+        parts.push("Installed RenoAdblock Root CA into your macOS login keychain.".to_string());
     } else {
-        format!(
-            "Could not auto-trust certificate: {}",
+        parts.push(format!(
+            "macOS keychain: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        )
-    };
+        ));
+    }
+    if ff.profiles_installed > 0 || ff.policies_written {
+        parts.push(format!(
+            "Firefox trust configured ({} profile(s)).",
+            ff.profiles_installed
+        ));
+    }
     Ok(CaInstallReport {
         installed_automatically: installed,
-        summary,
+        summary: parts.join(" "),
         manual_steps: format!(
             "Open Keychain Access -> import \"{}\" -> Trust -> Always Trust.",
             cert_pem_path.display()
@@ -561,18 +588,26 @@ fn install_ca_windows(cert_pem_path: &Path) -> Result<CaInstallReport, PlatformE
     let output = std::process::Command::new("certutil")
         .args(["-user", "-addstore", "Root", &cert_pem_path.to_string_lossy()])
         .output()?;
-    let installed = output.status.success();
-    let summary = if installed {
-        "Installed RenoAdblock Root CA into Windows Current User Trusted Root store.".to_string()
+    let ff = firefox_ca::install_firefox_root_ca(cert_pem_path);
+    let installed = output.status.success() || ff.profiles_installed > 0 || ff.policies_written;
+    let mut parts = Vec::new();
+    if output.status.success() {
+        parts.push("Installed RenoAdblock Root CA into Windows Current User Trusted Root store.".to_string());
     } else {
-        format!(
-            "certutil returned error: {}",
+        parts.push(format!(
+            "certutil returned: {}",
             String::from_utf8_lossy(&output.stdout).trim()
-        )
-    };
+        ));
+    }
+    if ff.profiles_installed > 0 || ff.policies_written {
+        parts.push(format!(
+            "Firefox trust configured ({} profile(s)).",
+            ff.profiles_installed
+        ));
+    }
     Ok(CaInstallReport {
         installed_automatically: installed,
-        summary,
+        summary: parts.join(" "),
         manual_steps: format!(
             "Double-click \"{}\" -> Install Certificate -> Current User -> Trusted Root Certification Authorities.",
             cert_pem_path.display()

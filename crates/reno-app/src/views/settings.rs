@@ -112,6 +112,58 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_toggle(Message::ToggleAutoSystemProxy),
             ]
             .align_y(Alignment::Center),
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            row![
+                column![
+                    text(tr(lang, "Minimize to System Tray on Close", "Thu gọn xuống khay hệ thống khi đóng cửa sổ"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Keeps ad-blocking & DNS running silently in the background when you close the main window.",
+                        "Giữ bộ lọc quảng cáo & DNS chạy ngầm ổn định khi đóng cửa sổ chính."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                toggler(app.config.ui.minimize_to_tray)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleMinimizeToTray),
+            ]
+            .align_y(Alignment::Center),
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            row![
+                column![
+                    text(tr(lang, "Background Auto-Update Filter Lists", "Tự động cập nhật bộ lọc chạy ngầm"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Automatically refreshes EasyList, EasyPrivacy, and AdGuard rulesets on schedule.",
+                        "Tự tải mới định kỳ các bộ lọc EasyList, EasyPrivacy và AdGuard theo chu kỳ."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                row![
+                    interval_btn("6h", 6, app.config.ui.auto_update_hours, mode),
+                    interval_btn("12h", 12, app.config.ui.auto_update_hours, mode),
+                    interval_btn("24h", 24, app.config.ui.auto_update_hours, mode),
+                    interval_btn("72h", 72, app.config.ui.auto_update_hours, mode),
+                ]
+                .spacing(4),
+                toggler(app.config.ui.auto_update_filters)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleAutoUpdateFilters),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
         ]
         .spacing(12),
     )
@@ -142,6 +194,10 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             .width(Length::Fill)
             .style(theme::inset_panel_style(mode)),
             row![
+                button(text(tr(lang, "Export Config Backup", "Sao lưu cấu hình")).size(13))
+                    .padding([8, 14])
+                    .style(theme::primary_button_style(mode))
+                    .on_press(Message::ExportConfigBackup),
                 button(text(tr(lang, "Open Data Folder", "Mở thư mục dữ liệu")).size(13))
                     .padding([8, 14])
                     .style(theme::ghost_button_style(mode, false))
@@ -152,7 +208,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_press(Message::ResetStats),
                 space::horizontal(),
                 text(format!(
-                    "RenoAdblock v0.1.0 • Pure Rust • iced 0.14 • {}",
+                    "RenoAdblock v1.0.0 • Pure Rust • iced 0.14 • {}",
                     reno_platform::platform_name()
                 ))
                 .size(12)
@@ -170,5 +226,18 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     column![header, appearance_card, system_card, about_card]
         .spacing(16)
         .width(Length::Fill)
+        .into()
+}
+
+fn interval_btn<'a>(
+    label: &'a str,
+    hours: u32,
+    current: u32,
+    mode: ThemeMode,
+) -> Element<'a, Message> {
+    button(text(label).size(11))
+        .padding([5, 9])
+        .style(theme::ghost_button_style(mode, current == hours))
+        .on_press(Message::SetAutoUpdateHours(hours))
         .into()
 }

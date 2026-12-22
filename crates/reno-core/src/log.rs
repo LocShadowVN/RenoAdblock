@@ -8,31 +8,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub enum FilterAction {
     Allowed,
     Blocked,
+    Redirected,
     Modified,
     CosmeticInjected,
+    CspInjected,
+    BodyReplaced,
     DnsBlocked,
     DnsAllowed,
     Bypassed,
+    PinningBypassed,
 }
 
 impl FilterAction {
     pub fn is_blocked(self) -> bool {
-        matches!(self, Self::Blocked | Self::DnsBlocked)
+        matches!(self, Self::Blocked | Self::DnsBlocked | Self::Redirected)
     }
 
     pub fn is_modified(self) -> bool {
-        matches!(self, Self::Modified | Self::CosmeticInjected)
+        matches!(
+            self,
+            Self::Modified | Self::CosmeticInjected | Self::CspInjected | Self::BodyReplaced
+        )
     }
 
     pub fn badge(self) -> &'static str {
         match self {
             Self::Allowed => "ALLOWED",
             Self::Blocked => "BLOCKED",
+            Self::Redirected => "REDIRECT",
             Self::Modified => "PRIVACY",
             Self::CosmeticInjected => "COSMETIC",
+            Self::CspInjected => "CSP",
+            Self::BodyReplaced => "REPLACE",
             Self::DnsBlocked => "DNS BLOCK",
             Self::DnsAllowed => "DNS OK",
             Self::Bypassed => "BYPASS",
+            Self::PinningBypassed => "PIN-BYPASS",
         }
     }
 }
@@ -130,7 +141,10 @@ impl FilteringLog {
                 LogFilter::AllowedOnly => {
                     matches!(
                         e.action,
-                        FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed
+                        FilterAction::Allowed
+                            | FilterAction::DnsAllowed
+                            | FilterAction::Bypassed
+                            | FilterAction::PinningBypassed
                     )
                 }
             })

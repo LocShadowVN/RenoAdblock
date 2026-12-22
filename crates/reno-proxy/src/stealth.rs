@@ -103,7 +103,7 @@ pub fn apply_request_stealth(
     actions
 }
 
-/// Strips third-party `Set-Cookie` headers from upstream responses when enabled.
+/// Strips third-party `Set-Cookie` headers and optionally enforces first-party cookie TTL cap.
 pub fn apply_response_stealth(
     headers: &mut HeaderMap,
     stealth: &StealthConfig,
@@ -114,6 +114,35 @@ pub fn apply_response_stealth(
     }
     if stealth.block_third_party_cookies && is_third_party && headers.remove(SET_COOKIE).is_some() {
         return Some("Strip-3P-SetCookie");
+    }
+
+    if !is_third_party && stealth.cookie_ttl_minutes > 0 && headers.contains_key(SET_COOKIE) {
+        let max_age_secs = u64::from(stealth.cookie_ttl_minutes) * 60;
+        let rewritten: Vec<HeaderValue> = headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|raw| {
+                let mut parts: Vec<String> = raw
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|p| {
+                        let low = p.to_ascii_lowercase();
+                        !low.starts_with("expires=") && !low.starts_with("max-age=")
+                    })
+                    .map(ToString::to_string)
+                    .collect();
+                parts.push(format!("Max-Age={max_age_secs}"));
+                HeaderValue::from_str(&parts.join("; ")).ok()
+            })
+            .collect();
+        if !rewritten.is_empty() {
+            headers.remove(SET_COOKIE);
+            for v in rewritten {
+                headers.append(SET_COOKIE, v);
+            }
+            return Some("Cap-1P-CookieTTL");
+        }
     }
     None
 }

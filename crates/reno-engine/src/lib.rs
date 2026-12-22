@@ -4,6 +4,7 @@ pub mod parser;
 pub mod removeparam;
 pub mod scriptlets;
 pub mod starter;
+pub mod surrogates;
 pub mod types;
 pub mod updater;
 
@@ -11,7 +12,9 @@ pub use domain::{domain_matches, extract_registrable_domain, is_third_party, nor
 pub use engine::{EngineStats, FilterEngine, FilterEngineBuilder, TestReport};
 pub use scriptlets::{build_html_injection_payload, render_scriptlet};
 pub use starter::BUILTIN_STARTER_RULES;
+pub use surrogates::{lookup_surrogate, SurrogateResource};
 pub use types::{
-    CosmeticResult, MatchedRule, NetworkDecision, RequestContext, ResourceType, ScriptletCall,
+    CosmeticResult, MatchedRule, NetworkDecision, ReplaceAction, RequestContext, ResourceType,
+    ResponseDirectives, ScriptletCall,
 };
 pub use updater::{FilterUpdateResult, FilterUpdater};

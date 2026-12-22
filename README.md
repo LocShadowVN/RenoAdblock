@@ -1,116 +1,99 @@
 # RenoAdblock
 
-**RenoAdblock** is a fast, cross-platform (**Windows, macOS, Linux**) desktop ad-blocking and privacy shield written **100% in Rust** with a friendly, accessible **iced** desktop UI.
+**RenoAdblock** is a fast, cross-platform (**Windows, macOS, Linux**) desktop ad-blocking and privacy shield written **100% in Rust** with a friendly **iced** GUI and native installers (`.deb`, Windows `Setup.exe`, macOS `.dmg`).
 
-Designed to bring **AdGuard Desktop-level** local protection with zero cloud telemetry and zero native C/Electron bloat, RenoAdblock filters ads, trackers, telemetry, tracking URL parameters, cosmetic ad slots, and CNAME-cloaked trackers directly on your machine.
+Designed to bring **AdGuard Desktop-class** local protection with zero cloud telemetry and zero Electron/WebView overhead, RenoAdblock filters ads, trackers, telemetry, tracking URL parameters, cosmetic & dynamic ExtendedCSS ad slots, and CNAME-cloaked trackers directly on your machine.
 
 ---
 
-## Key Features
+## Features
 
 ### AdGuard-Grade Filter Engine (`reno-engine`)
-- **Industry-Standard Filter Subscriptions** out of the box:
-  - **EasyList** & **EasyPrivacy**
+- **Curated Filter Subscriptions** built in + background auto-updates:
+  - **EasyList**, **EasyPrivacy**
   - **AdGuard Base Filter**, **AdGuard Tracking Protection**, **AdGuard Annoyances**
-  - **Peter Lowe's Ad & Tracking List**
-  - **URLHaus Malicious URL Blocklist**
-  - **OISD Small** & **ABPVN (Vietnamese)**
-  - **Bundled Offline Starter Shield** (works immediately on first launch)
-  - Add any custom remote `https://...` subscription URL or local `.txt` filter file
-- **Full ABP / AdGuard / Hosts Syntax Support**:
-  - Domain anchors (`||ads.example.com^`), wildcards (`*`), separators (`^`), URL prefixes (`|https://...`), regex (`/pattern/`)
-  - Modifiers: `$third-party`/`$first-party`, `$domain=...`, `$script`, `$image`, `$stylesheet`, `$xhr`, `$subdocument`, `$ping`, `$websocket`, `$media`, `$font`, `$document`, `$important`, `$badfilter`, `$empty`, `$match-case`
-  - Exception rules (`@@...`, `$document`, `$elemhide`, `$generichide`)
-  - **AdGuard `$removeparam`** query-parameter stripping (exact, negated, and regex)
-  - **Cosmetic Element Hiding (`##`, `#@#`)**, extended CSS (`#$#`, `:style()`), and safe anti-adblock/privacy scriptlets (`##+js(...)`, `#%#//scriptlet(...)`)
-  - Hosts format (`0.0.0.0 domain.com`, `127.0.0.1 domain.com`) and plain domain lists
+  - **Peter Lowe's Ad & Tracking List**, **URLHaus Malware**, **OISD Small**, **ABPVN (Vietnamese)**
+  - **Bundled Offline Starter Shield** (instant protection on first launch)
+  - Custom remote `https://...` URLs or local `.txt` filter files
+- **Full ABP / uBlock Origin / AdGuard / Hosts Syntax**:
+  - Network rules (`||domain^`, wildcards `*`, separators `^`, `|prefix`, `/regex/`)
+  - Modifiers: `$third-party`/`$first-party`, `$domain=`, `$denyallow=`, `$method=`, resource types (`$script`, `$image`, `$xhr`, `$subdocument`, `$ping`, `$websocket`, `$document`, ...), `$important`, `$badfilter`, `$empty`, `$match-case`, `@@` exceptions
+  - **`$redirect` & `$redirect-rule` Surrogates**: Built-in drop-in stubs for `googlesyndication-adsbygoogle`, `google-analytics-analytics`, `google-analytics-ga`, `googletagmanager-gtm`, `google-ima3`, `amazon-apstag`, `scorecardresearch-beacon`, `doubleclick-instream-ad-status`, `prevent-bab`, `popads-dummy`, `1x1-transparent.gif`, `2x2-transparent.png`, `noopjs`, `noopcss`, `noopframe`
+  - **`$csp=`** Content-Security-Policy header injection (blocks inline popunders & ad scripts)
+  - **`$replace=/regex/replacement/flags`** live HTML/JS/JSON response body rewriting
+  - **`$responseheader=`** tracking response header stripping
+  - **`$removeparam=`** exact, negated, and regex query-parameter stripping
+  - **Cosmetic CSS (`##`, `#@#`, `#$#`, `:style()`)** + **Procedural ExtendedCSS** (`:has-text()`, `:contains()`, `:upward()`, `:matches-css()`, `:xpath()`, `:remove()`, `:-abp-has()`) with live `MutationObserver`
+  - **30+ AdGuard/uBO Scriptlets** (`json-prune`, `json-prune-fetch-response`, `json-prune-xhr-response`, `abort-on-property-read`, `abort-on-property-write`, `abort-current-inline-script`, `set-constant`, `prevent-setTimeout`, `prevent-setInterval`, `prevent-addEventListener`, `prevent-fetch`, `prevent-xhr`, `prevent-window-open`, `noeval`, `remove-attr`, `remove-class`, `nowebrtc`, `no-floc`, `hide-in-shadow-dom`, ...)
 
-### Local HTTP/HTTPS MITM & SNI Proxy (`reno-proxy` + `reno-tls`)
-- **Zero-Config SNI/Domain Blocking** immediately blocks ad/tracker domains on HTTPS `CONNECT` even before trusting a certificate.
-- **Full HTTPS Deep Filtering (MITM)**: Generates a unique, per-device **ECDSA P-256 X.509v3 Root CA** locally (`0600` private key permissions on Unix; strictly verified upstream via `rustls` + `webpki-roots`), enabling sub-path filtering, `$removeparam`, Stealth Mode, and HTML cosmetic/scriptlet injection.
-- **Smart Blocked Stubs**: Neutralizes blocked images with a 1x1 transparent GIF, blocked scripts/CSS with clean empty comments, and blocked pages with a clear shield block page.
-- **HTTPS Bypass List**: Pre-configured bypass list for cert-pinned / OS-update domains, customizable in UI.
+### HTTP/1.1 + HTTP/2 MITM Proxy & Stealth Mode (`reno-proxy` + `reno-tls`)
+- **HTTP/2 (ALPN `h2`) & HTTP/1.1** on both browser-facing MITM and upstream connections.
+- **Full Decompression (`gzip`, `deflate`, `br` Brotli, `zstd` Zstandard)** for reliable `$replace`, cosmetic CSS, ExtendedCSS, and scriptlet injection on modern CDNs.
+- **Pure-Rust ECDSA P-256 X.509v3 Root CA** generated uniquely per machine (`0600` key permissions on Unix; strictly verified upstream via `rustls` + `webpki-roots`).
+- **Auto-Learning Cert-Pinning Bypass**: Automatically detects apps that reject custom CAs (banking, Discord, Steam, etc.) and bypasses them smoothly on retry.
+- **Stealth Mode**: 60+ tracking URL parameters stripped (`utm_*`, `fbclid`, `gclid`, `msclkid`, ...), `Sec-GPC: 1`, `DNT: 1`, cross-site `Referer` hiding, third-party `Cookie`/`Set-Cookie` blocking, optional **self-destructing first-party cookies (TTL)**, Client Hints (`Sec-CH-UA*`) & tracking header stripping, WebRTC IP leak guard, and ping/beacon blocking.
 
-### Stealth Mode Privacy Shield
-- Strips 60+ tracking URL parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, `igshid`, `mc_eid`, etc.)
-- Sends **Global Privacy Control (`Sec-GPC: 1`)** & **Do-Not-Track (`DNT: 1`)**
-- Hides cross-domain `Referer` headers
-- Blocks third-party `Cookie` & `Set-Cookie` headers
-- Strips tracking headers (`X-Client-Data`, `X-Forwarded-For`, `Via`, 3p `X-Requested-With`)
-- Masks browser Client Hints (`Sec-CH-UA*`) and optional custom `User-Agent`
-- Blocks WebRTC IP leaks & Topics/FLoC APIs via HTML scriptlets
-- Blocks background `ping` / `navigator.sendBeacon` telemetry
+### Local DNS Blocker & CNAME Cloaking Defense
+- Local UDP DNS server (`127.0.0.1:5353`) with TTL LRU cache.
+- Encrypted **DNS-over-HTTPS (DoH)**: Cloudflare (`1.1.1.1`), Quad9 (`9.9.9.9`), AdGuard DNS, Google DNS.
+- **CNAME Cloaking Defense**: Inspects upstream CNAME chains and blocks first-party aliases pointing to hidden tracker domains.
 
-### Built-in Local DNS Blocker & CNAME Uncloaking
-- Local UDP DNS listener (`127.0.0.1:5353` by default) with TTL LRU cache
-- Encrypted **DNS-over-HTTPS (DoH)** upstreams: Cloudflare (`1.1.1.1`), Quad9 (`9.9.9.9`), AdGuard DNS, Google DNS
-- **CNAME Cloaking Defense**: Inspects upstream DNS answer chains and blocks first-party aliases pointing to hidden third-party trackers (e.g. `metrics.shop.com -> CNAME tracker.omtrdc.net`)
-- Configurable `0.0.0.0`/`::` or `NXDOMAIN` sinkhole mode
-
-### Friendly Cross-Platform Desktop UI (`reno-app` — `iced 0.14`)
-- **Shield Dark** & **Trust Light** themes with WCAG >=4.5:1 contrast and geometric SVG icons
-- Bilingual interface: **English** and **Tiếng Việt**
-- **Dashboard**: Hero master shield toggle, 4 KPI cards, live 60-second streaming traffic chart, top blocked domains
-- **Filter Lists**: Category filter, search, 1-click update all, custom URL subscriptions
-- **Privacy Shield**: Granular Stealth Mode controls with plain-language descriptions
-- **Filtering Log**: Live request inspector with 1-click **Block** / **Allow** actions
-- **Rules & Tester**: Custom user rules editor, allowlist manager, and interactive URL rule tester
-- **DNS & HTTPS**: One-click OS Root CA installer, proxy port config, DoH & CNAME settings
-- **Cross-Platform OS Integration** (`reno-platform`): System proxy toggle, Root CA trust helper, and launch-at-startup for Windows, macOS, and Linux
+### Native Desktop UX & OS Integration (`reno-app` + `reno-platform`)
+- **Friendly `iced 0.14` UI**: Shield Dark & Trust Light themes, crisp vector SVG icons, bilingual **English / Tiếng Việt**, real-time 60s traffic chart, live Filtering Log with 1-click Block/Allow, interactive URL Rule Tester, and config backup export.
+- **Native System Tray**: Minimize to tray on close (`ksni` StatusNotifierItem on Linux; native tray on Windows & macOS) + headless daemon mode (`--headless`).
+- **One-Click OS & Browser Setup**:
+  - System Proxy toggle (Windows Registry + WinINet refresh, macOS `networksetup`, Linux GNOME/KDE)
+  - Automatic Root CA installation into Windows Root Store, macOS Keychain, Linux Chromium/Chrome/Brave NSS DB, **and Firefox profiles / Enterprise `policies.json`**
+  - Launch at OS startup & background scheduled filter list auto-updates
 
 ---
 
-## Workspace Structure
+## Downloads & Native Installers
 
-```text
-RenoAdblock/
-├── Cargo.toml                 # Workspace definition
-├── crates/
-│   ├── reno-core/             # Config (TOML), filter catalog, stats, ring-buffered log
-│   ├── reno-engine/           # EasyList / EasyPrivacy / AdGuard / Hosts / Cosmetic engine
-│   ├── reno-tls/              # Pure-Rust RFC 5280 X.509v3 Root CA & cached leaf signer
-│   ├── reno-proxy/            # HTTP/HTTPS MITM proxy, Stealth Mode, HTML injector, DNS/DoH server
-│   ├── reno-platform/         # Windows / macOS / Linux system proxy, CA install, autostart
-│   └── reno-app/              # Cross-platform iced 0.14 desktop UI + headless CLI mode
-├── design-system/             # Persisted UI design tokens (MASTER.md)
-├── spec/                      # Architecture specification
-└── .github/workflows/ci.yml   # Windows, macOS, and Linux CI/CD build & test matrix
+Pre-built installers for all 3 platforms are produced automatically in **GitHub Releases** and **GitHub Actions Artifacts**:
+
+| Platform | Installer | Portable |
+|---|---|---|
+| **Windows (x64)** | `RenoAdblock-1.0.0-Windows-x64-Setup.exe` (Inno Setup) | `RenoAdblock-1.0.0-Windows-x64-Portable.zip` |
+| **macOS (Apple Silicon / Intel)** | `RenoAdblock-1.0.0-macOS-*.dmg` (`RenoAdblock.app`) | `RenoAdblock-1.0.0-macOS-*.tar.gz` |
+| **Linux (Debian / Ubuntu)** | `renoadblock_1.0.0_amd64.deb` | `RenoAdblock-1.0.0-Linux-x64.tar.gz` |
+
+### Install `.deb` on Debian / Ubuntu
+```bash
+sudo apt install ./renoadblock_1.0.0_amd64.deb
 ```
 
 ---
 
-## Quick Start
+## Build from Source
 
 ### Prerequisites
 - Rust stable toolchain (`rustc >= 1.88`, `cargo`)
-- On Linux: `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libfontconfig1-dev`
+- On Linux: `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libfontconfig1-dev`, `dpkg-dev`
 
-### Run Desktop App
+### Run or Package Locally
 ```bash
+# Run desktop app
 cargo run --release -p reno-app
-```
 
-### Run Headless Proxy/DNS Mode (CLI / Server)
-```bash
+# Run headless daemon (CLI / server)
 cargo run --release -p reno-app -- --headless
-```
 
-### Run Full Test Suite
-```bash
+# Run all unit & end-to-end tests
 cargo test --workspace
+
+# Build Debian/Ubuntu .deb package (Linux)
+cargo build --release -p reno-app
+./packaging/linux/build-deb.sh 1.0.0 target/release/renoadblock
+
+# Build macOS .dmg installer (macOS)
+cargo build --release -p reno-app
+./packaging/macos/build-dmg.sh 1.0.0 target/release/renoadblock
+
+# Build Windows Setup.exe (Windows with Inno Setup 6)
+cargo build --release -p reno-app
+iscc /DAppVersion=1.0.0 packaging\windows\renoadblock.iss
 ```
-
----
-
-## HTTPS Deep Filtering Setup
-
-1. Launch **RenoAdblock** and open **DNS & HTTPS**.
-2. Click **Install Root CA**:
-   - **Windows**: Installs into Current User Trusted Root store via `certutil -user -addstore Root` (no Administrator prompt needed).
-   - **macOS**: Installs into your login Keychain via `security add-trusted-cert`.
-   - **Linux**: Installs into Chromium/Chrome/Brave NSS database (`~/.pki/nssdb`) automatically, and displays copyable system-wide (`update-ca-certificates` / `trust extract-compat`) and Firefox instructions.
-3. Click **Enable System Proxy** on the Dashboard (or point any browser/app to `127.0.0.1:8888`).
-4. Click **Update All Enabled** in **Filter Lists** to download full EasyList, EasyPrivacy, and AdGuard rulesets.
 
 ---
 

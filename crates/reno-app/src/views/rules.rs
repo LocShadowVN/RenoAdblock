@@ -65,6 +65,15 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
 
     if let Some(report) = &app.tester_report {
         let (badge_label, badge_bg, badge_fg, rule_detail) = match &report.decision {
+            NetworkDecision::Redirected {
+                rule,
+                resource_name,
+            } => (
+                "REDIRECT (SURROGATE)",
+                t.warning_soft,
+                t.warning,
+                format!("{} -> {} ({})", rule.filter_list, resource_name, rule.raw),
+            ),
             NetworkDecision::Blocked { rule } => (
                 "BLOCKED",
                 t.danger_soft,
@@ -112,11 +121,25 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             );
         }
 
+        if !report.response_directives.is_empty() {
+            res_col = res_col.push(
+                text(format!(
+                    "Response modifiers: {} $csp • {} $replace • {} $responseheader",
+                    report.response_directives.csp_policies.len(),
+                    report.response_directives.replace_actions.len(),
+                    report.response_directives.strip_headers.len()
+                ))
+                .size(12)
+                .color(t.warning),
+            );
+        }
+
         if !report.cosmetic.is_empty() {
             res_col = res_col.push(
                 text(format!(
-                    "Cosmetic rules ready for document: {} CSS selectors, {} style injections, {} scriptlets",
+                    "Cosmetic rules ready for document: {} CSS, {} ExtendedCSS procedural, {} style, {} scriptlets",
                     report.cosmetic.hide_selectors.len(),
+                    report.cosmetic.procedural_selectors.len(),
                     report.cosmetic.css_injections.len(),
                     report.cosmetic.scriptlets.len()
                 ))

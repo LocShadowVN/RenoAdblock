@@ -1,8 +1,33 @@
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use http::{Response, StatusCode};
 use http_body_util::Full;
-use reno_engine::{MatchedRule, ResourceType};
+use reno_engine::{lookup_surrogate, MatchedRule, ResourceType};
+
+/// Builds a `200 OK` AdGuard/uBO `$redirect` surrogate response (mock adsbygoogle, analytics, ima3, transparent gif, etc.).
+pub fn build_redirect_response(resource_name: &str, rule: &MatchedRule) -> Response<Full<Bytes>> {
+    let surrogate = lookup_surrogate(resource_name);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, surrogate.content_type)
+        .header(CACHE_CONTROL, "no-store")
+        .header(
+            HeaderName::from_static("x-renoadblock"),
+            HeaderValue::from_static("redirect"),
+        )
+        .header(
+            HeaderName::from_static("x-renoadblock-resource"),
+            HeaderValue::from_static(surrogate.canonical_name),
+        );
+
+    if let Ok(val) = HeaderValue::from_str(&rule.filter_list) {
+        builder = builder.header(HeaderName::from_static("x-renoadblock-list"), val);
+    }
+
+    builder
+        .body(Full::new(Bytes::from_static(surrogate.body)))
+        .unwrap()
+}
 
 /// 1x1 transparent GIF (43 bytes) used to neutralize blocked ad/tracker pixels cleanly.
 const TRANSPARENT_1X1_GIF: &[u8] = &[

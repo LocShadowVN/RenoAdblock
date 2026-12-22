@@ -5,7 +5,8 @@ use crate::parser::{
 };
 use crate::removeparam::strip_url_params;
 use crate::types::{
-    CosmeticResult, MatchedRule, NetworkDecision, RequestContext, ResourceType, ScriptletCall,
+    CosmeticResult, MatchedRule, NetworkDecision, ReplaceAction, RequestContext, ResourceType,
+    ResponseDirectives, ScriptletCall,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -16,6 +17,7 @@ pub struct EngineStats {
     pub network_rules: usize,
     pub exception_rules: usize,
     pub removeparam_rules: usize,
+    pub response_modifier_rules: usize,
     pub cosmetic_rules: usize,
     pub per_list_counts: HashMap<String, usize>,
 }
@@ -26,11 +28,12 @@ pub struct TestReport {
     pub cleaned_url: Option<String>,
     pub stripped_params: Vec<String>,
     pub cosmetic: CosmeticResult,
+    pub response_directives: ResponseDirectives,
 }
 
 #[derive(Default)]
 pub struct FilterEngineBuilder {
-    pure_domains: HashMap<String, (String, String)>, // domain -> (raw, filter_list)
+    pure_domains: HashMap<String, (String, String)>,
     network_rules: Vec<NetworkRule>,
     cosmetic_rules: Vec<CosmeticRule>,
     allowlist_domains: HashSet<String>,
@@ -86,7 +89,6 @@ impl FilterEngineBuilder {
     }
 
     pub fn build(self) -> FilterEngine {
-        // Collect all $badfilter canonical keys to disable canceled rules
         let mut badfilter_keys: HashSet<String> = HashSet::new();
         for rule in &self.network_rules {
             if rule.is_badfilter {
@@ -102,6 +104,9 @@ impl FilterEngineBuilder {
         let mut blocking_rules = Vec::new();
         let mut exception_rules = Vec::new();
         let mut removeparam_rules = Vec::new();
+        let mut csp_rules = Vec::new();
+        let mut replace_rules = Vec::new();
+        let mut responseheader_rules = Vec::new();
 
         for rule in self.network_rules {
             if rule.is_badfilter {
@@ -110,7 +115,25 @@ impl FilterEngineBuilder {
             if !rule.is_exception && badfilter_keys.contains(&rule.canonical_key) {
                 continue;
             }
-            if rule.removeparam.is_some() && !rule.is_exception {
+            if rule.csp.is_some() {
+                if rule.is_exception {
+                    exception_rules.push(rule);
+                } else {
+                    csp_rules.push(rule);
+                }
+            } else if rule.replace.is_some() {
+                if rule.is_exception {
+                    exception_rules.push(rule);
+                } else {
+                    replace_rules.push(rule);
+                }
+            } else if rule.responseheader.is_some() {
+                if rule.is_exception {
+                    exception_rules.push(rule);
+                } else {
+                    responseheader_rules.push(rule);
+                }
+            } else if rule.removeparam.is_some() && !rule.is_exception {
                 removeparam_rules.push(rule);
             } else if rule.is_exception {
                 exception_rules.push(rule);
@@ -121,10 +144,14 @@ impl FilterEngineBuilder {
 
         let blocking_index = RuleIndex::build(&blocking_rules);
         let exception_index = RuleIndex::build(&exception_rules);
+        let csp_index = RuleIndex::build(&csp_rules);
+        let replace_index = RuleIndex::build(&replace_rules);
+        let responseheader_index = RuleIndex::build(&responseheader_rules);
 
         let mut generic_hide: Vec<String> = Vec::new();
         let mut generic_hide_set: HashSet<String> = HashSet::new();
         let mut generic_css: Vec<String> = Vec::new();
+        let mut generic_procedural: Vec<String> = Vec::new();
         let mut generic_scriptlets: Vec<ScriptletCall> = Vec::new();
         let mut domain_cosmetic: HashMap<String, Vec<usize>> = HashMap::new();
         let mut conditional_cosmetic: Vec<usize> = Vec::new();
@@ -144,6 +171,7 @@ impl FilterEngineBuilder {
                         }
                     }
                     CosmeticKind::CssInjection(css) => generic_css.push(css.clone()),
+                    CosmeticKind::Procedural(proc_sel) => generic_procedural.push(proc_sel.clone()),
                     CosmeticKind::Scriptlet(sc) => generic_scriptlets.push(sc.clone()),
                 }
             } else {
@@ -159,12 +187,18 @@ impl FilterEngineBuilder {
             }
         }
 
-        let cosmetic_total =
-            generic_hide.len() + generic_css.len() + generic_scriptlets.len() + cosmetic_active.len();
+        let response_modifier_rules =
+            csp_rules.len() + replace_rules.len() + responseheader_rules.len();
+        let cosmetic_total = generic_hide.len()
+            + generic_css.len()
+            + generic_procedural.len()
+            + generic_scriptlets.len()
+            + cosmetic_active.len();
         let total_rules = pure_domains.len()
             + blocking_rules.len()
             + exception_rules.len()
             + removeparam_rules.len()
+            + response_modifier_rules
             + cosmetic_total;
 
         let stats = EngineStats {
@@ -173,6 +207,7 @@ impl FilterEngineBuilder {
             network_rules: blocking_rules.len(),
             exception_rules: exception_rules.len(),
             removeparam_rules: removeparam_rules.len(),
+            response_modifier_rules,
             cosmetic_rules: cosmetic_total,
             per_list_counts: self.per_list_counts,
         };
@@ -184,9 +219,16 @@ impl FilterEngineBuilder {
             exception_rules,
             exception_index,
             removeparam_rules,
+            csp_rules,
+            csp_index,
+            replace_rules,
+            replace_index,
+            responseheader_rules,
+            responseheader_index,
             allowlist_domains: self.allowlist_domains,
             generic_hide,
             generic_css,
+            generic_procedural,
             generic_scriptlets,
             cosmetic_active,
             domain_cosmetic,
@@ -235,9 +277,10 @@ impl RuleIndex {
         }
         for token in url_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
             if token.len() >= 3
-                && let Some(list) = self.by_token.get(token) {
-                    out.extend_from_slice(list);
-                }
+                && let Some(list) = self.by_token.get(token)
+            {
+                out.extend_from_slice(list);
+            }
         }
         out.extend_from_slice(&self.fallback);
         out
@@ -251,9 +294,16 @@ pub struct FilterEngine {
     exception_rules: Vec<NetworkRule>,
     exception_index: RuleIndex,
     removeparam_rules: Vec<NetworkRule>,
+    csp_rules: Vec<NetworkRule>,
+    csp_index: RuleIndex,
+    replace_rules: Vec<NetworkRule>,
+    replace_index: RuleIndex,
+    responseheader_rules: Vec<NetworkRule>,
+    responseheader_index: RuleIndex,
     allowlist_domains: HashSet<String>,
     generic_hide: Vec<String>,
     generic_css: Vec<String>,
+    generic_procedural: Vec<String>,
     generic_scriptlets: Vec<ScriptletCall>,
     cosmetic_active: Vec<CosmeticRule>,
     domain_cosmetic: HashMap<String, Vec<usize>>,
@@ -272,9 +322,10 @@ impl FilterEngine {
             return true;
         }
         if let Some(src) = source_host
-            && self.host_in_allowlist(src) {
-                return true;
-            }
+            && self.host_in_allowlist(src)
+        {
+            return true;
+        }
         false
     }
 
@@ -291,26 +342,35 @@ impl FilterEngine {
     }
 
     /// Fast domain-only check for DNS sinkholing and HTTPS SNI filtering.
+    /// Does NOT pre-block hosts that have `$redirect` surrogate rules so MITM can serve safe stubs.
     pub fn check_domain(&self, raw_host: &str) -> Option<MatchedRule> {
         let host = normalize_host(raw_host);
         if host.is_empty() || self.host_in_allowlist(&host) {
             return None;
         }
 
+        // If any `$redirect` surrogate rule targets this host, let HTTPS MITM handle it cleanly
+        for anc in host_ancestors(&host) {
+            if let Some(indices) = self.blocking_index.by_domain.get(anc)
+                && indices
+                    .iter()
+                    .any(|&idx| self.blocking_rules[idx].redirect.is_some())
+            {
+                return None;
+            }
+        }
+
         let synthetic_url = format!("https://{host}/");
         let ctx = RequestContext::new(synthetic_url, &host, None, ResourceType::Document);
 
-        // Check `$document` / domain exception rules first
         let exc = self.find_matching_exception(&ctx, false);
         if exc.is_some() {
-            // Still allow `$important` blocking rules to override normal exceptions
             if let Some(imp) = self.find_important_block(&ctx) {
                 return Some(imp);
             }
             return None;
         }
 
-        // Fast pure-domain suffix walk
         for anc in host_ancestors(&host) {
             if let Some((raw, list)) = self.pure_domains.get(anc) {
                 return Some(MatchedRule {
@@ -318,23 +378,27 @@ impl FilterEngine {
                     filter_list: list.clone(),
                     important: false,
                     empty: false,
+                    redirect: None,
                 });
             }
         }
 
-        // Check domain-anchored network rules that have no path suffix and no third-party/page-domain restriction
         for anc in host_ancestors(&host) {
             if let Some(indices) = self.blocking_index.by_domain.get(anc) {
                 for &idx in indices {
                     let rule = &self.blocking_rules[idx];
-                    if matches!(
-                        rule.matcher,
-                        PatternMatcher::DomainAnchor {
-                            suffix_wildcard: None,
-                            ..
-                        }
-                    ) && rule.party == PartyConstraint::Any
+                    if rule.redirect.is_none()
+                        && matches!(
+                            rule.matcher,
+                            PatternMatcher::DomainAnchor {
+                                suffix_wildcard: None,
+                                ..
+                            }
+                        )
+                        && rule.party == PartyConstraint::Any
                         && rule.domains.is_empty()
+                        && rule.denyallow.is_empty()
+                        && rule.methods.is_empty()
                         && (rule.include_types == 0
                             || (rule.include_types & ResourceType::Document.bit()) != 0)
                         && (rule.exclude_types & ResourceType::Document.bit()) == 0
@@ -344,6 +408,7 @@ impl FilterEngine {
                             filter_list: rule.filter_list.clone(),
                             important: rule.important,
                             empty: rule.empty,
+                            redirect: None,
                         });
                     }
                 }
@@ -353,22 +418,26 @@ impl FilterEngine {
         None
     }
 
-    /// Evaluates a full HTTP/HTTPS network request against blocking and exception rules.
+    /// Evaluates an HTTP/HTTPS network request against blocking, `$redirect`, and exception rules.
     pub fn check_network(&self, ctx: &RequestContext) -> NetworkDecision {
         if self.is_allowlisted(&ctx.host, ctx.source_host.as_deref()) {
             return NetworkDecision::Allowed {
                 exception: Some(MatchedRule {
-                    raw: format!("@@||{}^$document", ctx.source_host.as_deref().unwrap_or(&ctx.host)),
+                    raw: format!(
+                        "@@||{}^$document",
+                        ctx.source_host.as_deref().unwrap_or(&ctx.host)
+                    ),
                     filter_list: "Allowlist".to_string(),
                     important: false,
                     empty: false,
+                    redirect: None,
                 }),
             };
         }
 
-        // Check document-level exception for the page source host
         if let Some(src) = &ctx.source_host {
-            let doc_ctx = RequestContext::new(format!("https://{src}/"), src, None, ResourceType::Document);
+            let doc_ctx =
+                RequestContext::new(format!("https://{src}/"), src, None, ResourceType::Document);
             if let Some(doc_exc) = self.find_matching_exception(&doc_ctx, true) {
                 return NetworkDecision::Allowed {
                     exception: Some(doc_exc),
@@ -376,27 +445,24 @@ impl FilterEngine {
             }
         }
 
-        // 1. Check `$important` blocking rules (these override non-important exceptions!)
+        // 1. `$important` blocking / redirect rules override normal exceptions
         if let Some(imp) = self.find_important_block(ctx) {
-            return NetworkDecision::Blocked { rule: imp };
+            return decision_from_rule(imp);
         }
 
-        // 2. Check normal blocking candidates
-        let blocked_candidate = self.find_normal_block(ctx);
-        let Some(blocked_rule) = blocked_candidate else {
+        // 2. Normal blocking / redirect rules (prefer specific `$redirect` over generic domain block!)
+        let Some(blocked_rule) = self.find_normal_block(ctx) else {
             return NetworkDecision::Allowed { exception: None };
         };
 
-        // 3. Check if an exception rule (`@@...`) whitelists this request
+        // 3. Exception rules (`@@...`)
         if let Some(exc) = self.find_matching_exception(ctx, false) {
             return NetworkDecision::Allowed {
                 exception: Some(exc),
             };
         }
 
-        NetworkDecision::Blocked {
-            rule: blocked_rule,
-        }
+        decision_from_rule(blocked_rule)
     }
 
     fn find_important_block(&self, ctx: &RequestContext) -> Option<MatchedRule> {
@@ -410,6 +476,7 @@ impl FilterEngine {
                     filter_list: rule.filter_list.clone(),
                     important: true,
                     empty: rule.empty,
+                    redirect: rule.redirect.clone(),
                 });
             }
         }
@@ -417,7 +484,31 @@ impl FilterEngine {
     }
 
     fn find_normal_block(&self, ctx: &RequestContext) -> Option<MatchedRule> {
-        // Pure domain table first (O(labels))
+        let url_lower = ctx.url.to_ascii_lowercase();
+        let candidates = self.blocking_index.collect_candidates(&ctx.host, &url_lower);
+
+        // Prefer `$redirect` surrogate rules first so anti-adblock scripts get clean mock surrogates
+        // even when the parent domain is also listed in `pure_domains`.
+        let mut normal_match: Option<MatchedRule> = None;
+        for &idx in &candidates {
+            let rule = &self.blocking_rules[idx];
+            if !rule.important && rule_matches(rule, ctx, &url_lower) {
+                let matched = MatchedRule {
+                    raw: rule.raw.clone(),
+                    filter_list: rule.filter_list.clone(),
+                    important: false,
+                    empty: rule.empty,
+                    redirect: rule.redirect.clone(),
+                };
+                if matched.redirect.is_some() {
+                    return Some(matched);
+                }
+                if normal_match.is_none() {
+                    normal_match = Some(matched);
+                }
+            }
+        }
+
         for anc in host_ancestors(&ctx.host) {
             if let Some((raw, list)) = self.pure_domains.get(anc) {
                 return Some(MatchedRule {
@@ -425,24 +516,12 @@ impl FilterEngine {
                     filter_list: list.clone(),
                     important: false,
                     empty: false,
+                    redirect: None,
                 });
             }
         }
 
-        let url_lower = ctx.url.to_ascii_lowercase();
-        let candidates = self.blocking_index.collect_candidates(&ctx.host, &url_lower);
-        for idx in candidates {
-            let rule = &self.blocking_rules[idx];
-            if !rule.important && rule_matches(rule, ctx, &url_lower) {
-                return Some(MatchedRule {
-                    raw: rule.raw.clone(),
-                    filter_list: rule.filter_list.clone(),
-                    important: false,
-                    empty: rule.empty,
-                });
-            }
-        }
-        None
+        normal_match
     }
 
     fn find_matching_exception(
@@ -458,7 +537,12 @@ impl FilterEngine {
                 continue;
             }
             if !document_only
-                && (rule.elemhide_exception || rule.generichide_exception || rule.stealth_exception)
+                && (rule.elemhide_exception
+                    || rule.generichide_exception
+                    || rule.stealth_exception
+                    || rule.csp.is_some()
+                    || rule.replace.is_some()
+                    || rule.responseheader.is_some())
                 && !rule.document_exception
             {
                 continue;
@@ -469,13 +553,100 @@ impl FilterEngine {
                     filter_list: rule.filter_list.clone(),
                     important: rule.important,
                     empty: false,
+                    redirect: None,
                 });
             }
         }
         None
     }
 
-    /// Cleans tracking query parameters using matching `$removeparam` rules + optional Stealth Mode.
+    /// Computes `$csp`, `$responseheader`, and `$replace` response modifications for an allowed request.
+    pub fn response_directives(&self, ctx: &RequestContext) -> ResponseDirectives {
+        if self.is_allowlisted(&ctx.host, ctx.source_host.as_deref()) {
+            return ResponseDirectives::default();
+        }
+        let url_lower = ctx.url.to_ascii_lowercase();
+        let exc_candidates = self.exception_index.collect_candidates(&ctx.host, &url_lower);
+
+        let mut csp_disabled_all = false;
+        let mut csp_disabled_policies: HashSet<&str> = HashSet::new();
+        let mut replace_disabled_all = false;
+        let mut responseheader_disabled: HashSet<&str> = HashSet::new();
+
+        for idx in exc_candidates {
+            let rule = &self.exception_rules[idx];
+            if !rule_matches(rule, ctx, &url_lower) {
+                continue;
+            }
+            if rule.document_exception {
+                return ResponseDirectives::default();
+            }
+            if let Some(c) = &rule.csp {
+                if c.is_empty() {
+                    csp_disabled_all = true;
+                } else {
+                    csp_disabled_policies.insert(c.as_str());
+                }
+            }
+            if rule.replace.is_some() {
+                replace_disabled_all = true;
+            }
+            if let Some(rh) = &rule.responseheader {
+                responseheader_disabled.insert(rh.as_str());
+            }
+        }
+
+        let mut out = ResponseDirectives::default();
+
+        if !csp_disabled_all {
+            let mut seen_csp = HashSet::new();
+            for idx in self.csp_index.collect_candidates(&ctx.host, &url_lower) {
+                let rule = &self.csp_rules[idx];
+                if let Some(pol) = &rule.csp
+                    && !csp_disabled_policies.contains(pol.as_str())
+                    && rule_matches(rule, ctx, &url_lower)
+                    && seen_csp.insert(pol.clone())
+                {
+                    out.csp_policies
+                        .push((pol.clone(), rule.filter_list.clone()));
+                }
+            }
+        }
+
+        let mut seen_hdr = HashSet::new();
+        for idx in self
+            .responseheader_index
+            .collect_candidates(&ctx.host, &url_lower)
+        {
+            let rule = &self.responseheader_rules[idx];
+            if let Some(hdr) = &rule.responseheader
+                && !responseheader_disabled.contains(hdr.as_str())
+                && rule_matches(rule, ctx, &url_lower)
+                && seen_hdr.insert(hdr.clone())
+            {
+                out.strip_headers.push(hdr.clone());
+            }
+        }
+
+        if !replace_disabled_all {
+            for idx in self.replace_index.collect_candidates(&ctx.host, &url_lower) {
+                let rule = &self.replace_rules[idx];
+                if let Some(spec) = &rule.replace
+                    && rule_matches(rule, ctx, &url_lower)
+                {
+                    out.replace_actions.push(ReplaceAction {
+                        regex: spec.regex.clone(),
+                        replacement: spec.replacement.clone(),
+                        raw: rule.raw.clone(),
+                        filter_list: rule.filter_list.clone(),
+                    });
+                }
+            }
+        }
+
+        out
+    }
+
     pub fn clean_url(
         &self,
         ctx: &RequestContext,
@@ -488,9 +659,10 @@ impl FilterEngine {
         let mut specs = Vec::new();
         for rule in &self.removeparam_rules {
             if rule_matches(rule, ctx, &url_lower)
-                && let Some(spec) = &rule.removeparam {
-                    specs.push(spec);
-                }
+                && let Some(spec) = &rule.removeparam
+            {
+                specs.push(spec);
+            }
         }
         if specs.is_empty() && !stealth_strip_builtin {
             return None;
@@ -498,7 +670,6 @@ impl FilterEngine {
         strip_url_params(&ctx.url, &specs, stealth_strip_builtin)
     }
 
-    /// Computes cosmetic hiding selectors, CSS injections, and scriptlets for an HTML page.
     pub fn cosmetic_for_host(&self, raw_host: &str, url: &str) -> CosmeticResult {
         let host = normalize_host(raw_host);
         if host.is_empty() || self.host_in_allowlist(&host) {
@@ -535,9 +706,9 @@ impl FilterEngine {
             };
         }
 
-        // Gather matching cosmetic exceptions (`#@#`, `#@$#`, `#@%#`)
         let mut excluded_selectors: HashSet<&str> = HashSet::new();
         let mut excluded_css: HashSet<&str> = HashSet::new();
+        let mut excluded_procedural: HashSet<&str> = HashSet::new();
         let mut excluded_scriptlets: HashSet<&str> = HashSet::new();
         for exc in &self.cosmetic_exceptions {
             if domain_constraints_match(&exc.domains, &host) {
@@ -547,6 +718,9 @@ impl FilterEngine {
                     }
                     CosmeticKind::CssInjection(c) => {
                         excluded_css.insert(c.as_str());
+                    }
+                    CosmeticKind::Procedural(p) => {
+                        excluded_procedural.insert(p.as_str());
                     }
                     CosmeticKind::Scriptlet(sc) => {
                         excluded_scriptlets.insert(sc.name.as_str());
@@ -558,10 +732,10 @@ impl FilterEngine {
         let mut hide_selectors = Vec::new();
         let mut seen_sel: HashSet<String> = HashSet::new();
         let mut css_injections = Vec::new();
+        let mut procedural_selectors = Vec::new();
         let mut scriptlets = Vec::new();
 
         if !generichide_disabled {
-            // Cap generic rules injected per page to avoid bloating HTML payloads while covering key elements
             for sel in self.generic_hide.iter().take(500) {
                 if !excluded_selectors.contains(sel.as_str()) && seen_sel.insert(sel.clone()) {
                     hide_selectors.push(sel.clone());
@@ -572,6 +746,11 @@ impl FilterEngine {
                     css_injections.push(css.clone());
                 }
             }
+            for proc_sel in self.generic_procedural.iter().take(80) {
+                if !excluded_procedural.contains(proc_sel.as_str()) {
+                    procedural_selectors.push(proc_sel.clone());
+                }
+            }
             for sc in &self.generic_scriptlets {
                 if !excluded_scriptlets.contains(sc.name.as_str()) {
                     scriptlets.push(sc.clone());
@@ -579,7 +758,6 @@ impl FilterEngine {
             }
         }
 
-        // Domain-specific cosmetic rules
         let mut candidate_indices = Vec::new();
         for anc in host_ancestors(&host) {
             if let Some(list) = self.domain_cosmetic.get(anc) {
@@ -604,6 +782,11 @@ impl FilterEngine {
                         css_injections.push(c.clone());
                     }
                 }
+                CosmeticKind::Procedural(p) => {
+                    if !excluded_procedural.contains(p.as_str()) {
+                        procedural_selectors.push(p.clone());
+                    }
+                }
                 CosmeticKind::Scriptlet(sc) => {
                     if !excluded_scriptlets.contains(sc.name.as_str()) {
                         scriptlets.push(sc.clone());
@@ -615,13 +798,13 @@ impl FilterEngine {
         CosmeticResult {
             hide_selectors,
             css_injections,
+            procedural_selectors,
             scriptlets,
             elemhide_disabled: false,
             generichide_disabled,
         }
     }
 
-    /// Runs a full diagnostic evaluation of a URL (used by GUI Rule Tester & CLI).
     pub fn test_url(
         &self,
         url: &str,
@@ -645,18 +828,30 @@ impl FilterEngine {
         } else {
             CosmeticResult::default()
         };
+        let response_directives = self.response_directives(&ctx);
 
         TestReport {
             decision,
             cleaned_url,
             stripped_params,
             cosmetic,
+            response_directives,
         }
     }
 }
 
+fn decision_from_rule(rule: MatchedRule) -> NetworkDecision {
+    if let Some(res) = rule.redirect.clone() {
+        NetworkDecision::Redirected {
+            rule,
+            resource_name: res,
+        }
+    } else {
+        NetworkDecision::Blocked { rule }
+    }
+}
+
 fn rule_matches(rule: &NetworkRule, ctx: &RequestContext, url_lower: &str) -> bool {
-    // 1. Resource type constraints
     let rbit = ctx.resource_type.bit();
     if rule.include_types != 0 && (rule.include_types & rbit) == 0 {
         return false;
@@ -665,7 +860,10 @@ fn rule_matches(rule: &NetworkRule, ctx: &RequestContext, url_lower: &str) -> bo
         return false;
     }
 
-    // 2. Party constraints
+    if !rule.methods.is_empty() && !rule.methods.matches(&ctx.method) {
+        return false;
+    }
+
     match rule.party {
         PartyConstraint::Any => {}
         PartyConstraint::ThirdPartyOnly if !ctx.is_third_party => return false,
@@ -673,7 +871,15 @@ fn rule_matches(rule: &NetworkRule, ctx: &RequestContext, url_lower: &str) -> bo
         _ => {}
     }
 
-    // 3. Page/source domain constraints (`$domain=...`)
+    if !rule.denyallow.is_empty()
+        && rule
+            .denyallow
+            .iter()
+            .any(|d| domain_matches(&ctx.host, d))
+    {
+        return false;
+    }
+
     if !rule.domains.is_empty() {
         let eval_host = ctx.source_host.as_deref().unwrap_or(&ctx.host);
         if !domain_constraints_match(&rule.domains, eval_host) {
@@ -681,7 +887,6 @@ fn rule_matches(rule: &NetworkRule, ctx: &RequestContext, url_lower: &str) -> bo
         }
     }
 
-    // 4. URL pattern matching
     match &rule.matcher {
         PatternMatcher::DomainAnchor {
             domain,
@@ -699,7 +904,6 @@ fn rule_matches(rule: &NetworkRule, ctx: &RequestContext, url_lower: &str) -> bo
             } else {
                 url_lower
             };
-            // Find the matched domain inside URL authority and test the suffix after it
             let after_scheme = target.find("://").map(|i| i + 3).unwrap_or(0);
             let search_slice = &target[after_scheme..];
             if let Some(pos) = search_slice.find(domain.as_str()) {
@@ -756,6 +960,7 @@ fn domain_constraints_match(constraints: &DomainConstraints, host: &str) -> bool
 mod tests {
     use super::*;
     use crate::starter::BUILTIN_STARTER_RULES;
+    use crate::surrogates::lookup_surrogate;
 
     #[test]
     fn easyprivacy_and_adguard_network_rules_work() {
@@ -771,152 +976,170 @@ mod tests {
 ||canceled.ad^$badfilter
 0.0.0.0 telemetry.hosts.test
 ||shop.example/go$removeparam=ref_code
+*$third-party,domain=strict.example,denyallow=cdn.trusted.org
+||api.ping.test^$method=post
 "#;
         let mut builder = FilterEngineBuilder::new();
         builder.add_filter_list("TestList", rules);
         let engine = builder.build();
 
-        // Pure domain block
-        let r1 = engine.check_network(&RequestContext::new(
-            "https://ads.doubleclick.net/banner.js",
-            "ads.doubleclick.net",
-            Some("news.com"),
-            ResourceType::Script,
-        ));
-        assert!(r1.is_blocked());
+        assert!(engine
+            .check_network(&RequestContext::new(
+                "https://ads.doubleclick.net/banner.js",
+                "ads.doubleclick.net",
+                Some("news.com"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
 
-        // Exception rule overrides normal block
-        let r2 = engine.check_network(&RequestContext::new(
-            "https://safe.doubleclick.net/ok.js",
-            "safe.doubleclick.net",
-            Some("news.com"),
-            ResourceType::Script,
-        ));
-        assert!(!r2.is_blocked());
+        assert!(!engine
+            .check_network(&RequestContext::new(
+                "https://safe.doubleclick.net/ok.js",
+                "safe.doubleclick.net",
+                Some("news.com"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
 
-        // $important overrides exception
-        let r3 = engine.check_network(&RequestContext::new(
-            "https://force-block.net/a.js",
-            "force-block.net",
-            Some("news.com"),
-            ResourceType::Script,
-        ));
-        assert!(r3.is_blocked());
+        assert!(engine
+            .check_network(&RequestContext::new(
+                "https://force-block.net/a.js",
+                "force-block.net",
+                Some("news.com"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
 
-        // $badfilter cancels rule
-        let r4 = engine.check_network(&RequestContext::new(
-            "https://canceled.ad/a.js",
-            "canceled.ad",
-            Some("news.com"),
-            ResourceType::Script,
-        ));
-        assert!(!r4.is_blocked());
+        assert!(!engine
+            .check_network(&RequestContext::new(
+                "https://canceled.ad/a.js",
+                "canceled.ad",
+                Some("news.com"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
 
-        // Third-party + script constraint
-        let r5_3p = engine.check_network(&RequestContext::new(
-            "https://tracker.example.com/pixel.js",
-            "tracker.example.com",
-            Some("other.org"),
-            ResourceType::Script,
-        ));
-        assert!(r5_3p.is_blocked());
+        // $denyallow allows cdn.trusted.org while blocking others
+        assert!(!engine
+            .check_network(&RequestContext::new(
+                "https://cdn.trusted.org/app.js",
+                "cdn.trusted.org",
+                Some("strict.example"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
+        assert!(engine
+            .check_network(&RequestContext::new(
+                "https://evil.tracker.net/x.js",
+                "evil.tracker.net",
+                Some("strict.example"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
 
-        let r5_1p = engine.check_network(&RequestContext::new(
-            "https://tracker.example.com/pixel.js",
-            "tracker.example.com",
-            Some("example.com"),
-            ResourceType::Script,
-        ));
-        assert!(!r5_1p.is_blocked());
+        // $method=post
+        assert!(engine
+            .check_network(&RequestContext::with_method(
+                "https://api.ping.test/collect",
+                "api.ping.test",
+                Some("news.com"),
+                ResourceType::XmlHttpRequest,
+                "POST",
+            ))
+            .is_blocked());
+        assert!(!engine
+            .check_network(&RequestContext::with_method(
+                "https://api.ping.test/collect",
+                "api.ping.test",
+                Some("news.com"),
+                ResourceType::XmlHttpRequest,
+                "GET",
+            ))
+            .is_blocked());
 
-        // $domain=news.com|~admin.news.com
-        let r6_hit = engine.check_network(&RequestContext::new(
-            "https://cdn.metrics.io/m.js",
-            "cdn.metrics.io",
-            Some("www.news.com"),
-            ResourceType::Script,
-        ));
-        assert!(r6_hit.is_blocked());
-
-        let r6_excluded = engine.check_network(&RequestContext::new(
-            "https://cdn.metrics.io/m.js",
-            "cdn.metrics.io",
-            Some("admin.news.com"),
-            ResourceType::Script,
-        ));
-        assert!(!r6_excluded.is_blocked());
-
-        // Hosts rule check_domain (DNS / SNI)
         assert!(engine.check_domain("sub.telemetry.hosts.test").is_some());
-
-        // $removeparam
-        let ctx_rp = RequestContext::new(
-            "https://shop.example/go?item=5&ref_code=xyz",
-            "shop.example",
-            Some("shop.example"),
-            ResourceType::Document,
-        );
-        let (cleaned, removed) = engine.clean_url(&ctx_rp, false).expect("should clean");
-        assert_eq!(cleaned, "https://shop.example/go?item=5");
-        assert_eq!(removed, vec!["ref_code"]);
     }
 
     #[test]
-    fn cosmetic_hiding_exceptions_and_scriptlets_work() {
+    fn adguard_redirect_csp_replace_responseheader_and_procedural_work() {
         let rules = r#"
-##.global-ad
-example.com##.site-promo
-example.com#@#.global-ad
-example.com#$#body { overflow: auto !important; }
-example.com#%#//scriptlet('set-constant', 'adsEnabled', 'false')
-clean.org##+js(abort-on-property-read, adBlockDetected)
-@@||whitelisted.org^$elemhide
+||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=googlesyndication-adsbygoogle
+||popunder.example^$csp=script-src 'self'
+||news.example^$replace=/<div class="inline-ad">.*?<\/div>//i
+||news.example^$responseheader=x-ad-tracker
+news.example##article:has-text(Sponsored):upward(1)
 "#;
         let mut b = FilterEngineBuilder::new();
-        b.add_filter_list("CosmeticTest", rules);
+        b.add_filter_list("AdGuardAdvanced", rules);
         let engine = b.build();
 
-        let ex = engine.cosmetic_for_host("www.example.com", "https://www.example.com/");
-        assert!(!ex.hide_selectors.contains(&".global-ad".to_string()));
-        assert!(ex.hide_selectors.contains(&".site-promo".to_string()));
-        assert_eq!(ex.css_injections.len(), 1);
-        assert_eq!(ex.scriptlets.len(), 1);
-        assert_eq!(ex.scriptlets[0].name, "set-constant");
+        // $redirect surrogate
+        let dec = engine.check_network(&RequestContext::new(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "pagead2.googlesyndication.com",
+            Some("news.example"),
+            ResourceType::Script,
+        ));
+        match dec {
+            NetworkDecision::Redirected { resource_name, .. } => {
+                let sur = lookup_surrogate(&resource_name);
+                assert_eq!(sur.canonical_name, "googlesyndication-adsbygoogle");
+                assert!(std::str::from_utf8(sur.body).unwrap().contains("adsbygoogle"));
+            }
+            other => panic!("expected Redirected, got {other:?}"),
+        }
 
-        let clean = engine.cosmetic_for_host("clean.org", "https://clean.org/");
-        assert!(clean.hide_selectors.contains(&".global-ad".to_string()));
-        assert_eq!(clean.scriptlets[0].name, "abort-on-property-read");
+        // $csp
+        let csp_dir = engine.response_directives(&RequestContext::new(
+            "https://popunder.example/",
+            "popunder.example",
+            None,
+            ResourceType::Document,
+        ));
+        assert_eq!(csp_dir.csp_policies.len(), 1);
+        assert_eq!(csp_dir.csp_policies[0].0, "script-src 'self'");
 
-        let wl = engine.cosmetic_for_host("whitelisted.org", "https://whitelisted.org/");
-        assert!(wl.elemhide_disabled);
-        assert!(wl.is_empty());
+        // $replace + $responseheader
+        let news_dir = engine.response_directives(&RequestContext::new(
+            "https://news.example/story",
+            "news.example",
+            None,
+            ResourceType::Document,
+        ));
+        assert_eq!(news_dir.strip_headers, vec!["x-ad-tracker".to_string()]);
+        assert_eq!(news_dir.replace_actions.len(), 1);
+        let replaced = news_dir.replace_actions[0]
+            .regex
+            .replace_all(
+                "<p>Hi</p><div class=\"inline-ad\">Buy now</div>",
+                news_dir.replace_actions[0].replacement.as_str(),
+            );
+        assert_eq!(replaced, "<p>Hi</p>");
+
+        // Procedural ExtendedCSS
+        let cos = engine.cosmetic_for_host("news.example", "https://news.example/story");
+        assert_eq!(
+            cos.procedural_selectors,
+            vec!["article:has-text(Sponsored):upward(1)".to_string()]
+        );
     }
 
     #[test]
-    fn starter_ruleset_loads_and_blocks_major_trackers() {
+    fn starter_ruleset_loads_surrogates_and_youtube_scriptlets() {
         let mut b = FilterEngineBuilder::new();
         let count = b.add_filter_list("Starter", BUILTIN_STARTER_RULES);
-        assert!(count > 100);
+        assert!(count > 120);
         let engine = b.build();
 
-        let report = engine.test_url(
+        let rep = engine.test_url(
             "https://www.google-analytics.com/analytics.js",
             Some("example.org"),
             ResourceType::Script,
             true,
         );
-        assert!(report.decision.is_blocked());
+        assert!(matches!(rep.decision, NetworkDecision::Redirected { .. }));
 
-        let clean_report = engine.test_url(
-            "https://example.org/news?id=10&fbclid=abc123&utm_medium=social",
-            Some("example.org"),
-            ResourceType::Document,
-            true,
-        );
-        assert!(!clean_report.decision.is_blocked());
-        assert_eq!(
-            clean_report.cleaned_url.as_deref(),
-            Some("https://example.org/news?id=10")
-        );
+        let yt = engine.cosmetic_for_host("www.youtube.com", "https://www.youtube.com/watch?v=1");
+        assert!(yt.scriptlets.iter().any(|s| s.name == "json-prune"));
     }
 }

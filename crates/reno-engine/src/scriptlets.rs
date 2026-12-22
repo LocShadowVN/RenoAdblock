@@ -1,12 +1,24 @@
+//! Production AdGuard / uBlock Origin scriptlet library (30+ scriptlets)
+//! plus lightweight Procedural ExtendedCSS MutationObserver runtime.
+
 use crate::types::{CosmeticResult, ScriptletCall};
 
-/// Renders a single safe AdGuard/uBO scriptlet to JS code.
+/// Renders an AdGuard / uBlock Origin scriptlet call into self-contained safe JavaScript.
 pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
-    match call.name.as_str() {
+    let name = call.name.as_str();
+    let arg = |i: usize| call.args.get(i).map(|s| s.as_str()).unwrap_or("");
+
+    match name {
         "nowebrtc" | "prevent-webrtc" => Some(WEBRTC_GUARD_JS.to_string()),
         "no-floc" | "disable-topics" => Some(NO_FLOC_JS.to_string()),
+        "nobab" | "prevent-bab" | "bab-defuser" => Some(PREVENT_BAB_SCRIPTLET.to_string()),
+        "nofab" | "prevent-fab-3.2.0" => Some(PREVENT_BAB_SCRIPTLET.to_string()),
+        "popads-dummy" | "prevent-popads-net" => Some(POPADS_SCRIPTLET.to_string()),
+        "disable-newtab-links" => Some(DISABLE_NEWTAB_JS.to_string()),
+        "dir-string" => Some(DIR_STRING_JS.to_string()),
+
         "abort-on-property-read" | "aopr" => {
-            let prop = call.args.first()?;
+            let prop = arg(0);
             if !is_safe_js_ident_chain(prop) {
                 return None;
             }
@@ -14,9 +26,35 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 "(function(){{try{{var p={prop:?}.split('.');var o=window;for(var i=0;i<p.length-1;i++){{o=o[p[i]];if(!o)return;}}Object.defineProperty(o,p[p.length-1],{{get:function(){{throw new ReferenceError('RenoAdblock abort');}},set:function(){{}}}});}}catch(e){{}}}})();"
             ))
         }
+
+        "abort-on-property-write" | "aopw" => {
+            let prop = arg(0);
+            if !is_safe_js_ident_chain(prop) {
+                return None;
+            }
+            Some(format!(
+                "(function(){{try{{var p={prop:?}.split('.');var o=window;for(var i=0;i<p.length-1;i++){{o=o[p[i]];if(!o)return;}}var cur=o[p[p.length-1]];Object.defineProperty(o,p[p.length-1],{{get:function(){{return cur;}},set:function(){{throw new ReferenceError('RenoAdblock abort write');}}}});}}catch(e){{}}}})();"
+            ))
+        }
+
+        "abort-current-inline-script" | "abort-current-script" | "acis" => {
+            let prop = arg(0);
+            let search = arg(1);
+            if !is_safe_js_ident_chain(prop) {
+                return None;
+            }
+            Some(format!(
+                "(function(){{try{{var prop={prop:?},needle={search:?};var p=prop.split('.'),o=window;for(var i=0;i<p.length-1;i++){{o=o[p[i]];if(!o)return;}}var k=p[p.length-1],val=o[k];Object.defineProperty(o,k,{{get:function(){{var cs=document.currentScript;if(cs&&(!needle||(cs.textContent||'').indexOf(needle)!==-1))throw new ReferenceError('RenoAdblock acis');return val;}},set:function(v){{val=v;}}}});}}catch(e){{}}}})();"
+            ))
+        }
+
         "set-constant" | "set" => {
-            let prop = call.args.first()?;
-            let val = call.args.get(1).map(|s| s.as_str()).unwrap_or("undefined");
+            let prop = arg(0);
+            let val = if call.args.len() > 1 {
+                arg(1)
+            } else {
+                "undefined"
+            };
             if !is_safe_js_ident_chain(prop) {
                 return None;
             }
@@ -27,30 +65,204 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 "undefined" => "undefined",
                 "0" => "0",
                 "1" => "1",
+                "-1" => "-1",
                 "''" | "\"\"" | "emptyStr" => "''",
+                "emptyObj" => "{}",
+                "emptyArr" => "[]",
                 "noopFunc" => "function(){}",
                 "trueFunc" => "function(){return true;}",
                 "falseFunc" => "function(){return false;}",
+                "noopPromiseResolve" => "function(){return Promise.resolve();}",
+                "noopPromiseReject" => "function(){return Promise.reject();}",
                 _ => return None,
             };
             Some(format!(
                 "(function(){{try{{var p={prop:?}.split('.');var o=window;for(var i=0;i<p.length-1;i++){{if(!o[p[i]])o[p[i]]={{}};o=o[p[i]];}}Object.defineProperty(o,p[p.length-1],{{value:{js_val},writable:false,configurable:true}});}}catch(e){{}}}})();"
             ))
         }
+
         "remove-attr" | "ra" => {
-            let attr = call.args.first()?;
-            if !attr
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
+            let attrs = arg(0);
+            if attrs.is_empty() {
                 return None;
             }
-            let selector = call.args.get(1).map(|s| s.as_str()).unwrap_or("*");
-            let safe_sel = selector.replace('\\', "\\\\").replace('\'', "\\'");
+            let selector = if call.args.len() > 1 && !arg(1).is_empty() {
+                arg(1)
+            } else {
+                "*"
+            };
             Some(format!(
-                "(function(){{var run=function(){{document.querySelectorAll('{safe_sel}').forEach(function(el){{el.removeAttribute('{attr}');}});}};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();}})();"
+                "(function(){{var attrs={attrs:?}.split('|'),sel={selector:?};var run=function(){{try{{document.querySelectorAll(sel).forEach(function(el){{attrs.forEach(function(a){{el.removeAttribute(a.trim());}});}});}}catch(e){{}}}};run();document.addEventListener('DOMContentLoaded',run);new MutationObserver(run).observe(document.documentElement,{{childList:true,subtree:true,attributes:true}});}})();"
             ))
         }
+
+        "remove-class" | "rc" => {
+            let classes = arg(0);
+            if classes.is_empty() {
+                return None;
+            }
+            let selector = if call.args.len() > 1 && !arg(1).is_empty() {
+                arg(1)
+            } else {
+                "*"
+            };
+            Some(format!(
+                "(function(){{var cls={classes:?}.split('|'),sel={selector:?};var run=function(){{try{{document.querySelectorAll(sel).forEach(function(el){{cls.forEach(function(c){{el.classList.remove(c.trim());}});}});}}catch(e){{}}}};run();document.addEventListener('DOMContentLoaded',run);new MutationObserver(run).observe(document.documentElement,{{childList:true,subtree:true}});}})();"
+            ))
+        }
+
+        "json-prune" => {
+            let props = arg(0);
+            if props.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean);var prune=function(obj){{if(!obj||typeof obj!=='object')return obj;paths.forEach(function(p){{var parts=p.split('.'),cur=obj;for(var i=0;i<parts.length-1;i++){{if(!cur||typeof cur!=='object')return;cur=cur[parts[i]];}}if(cur&&typeof cur==='object')delete cur[parts[parts.length-1]];}});return obj;}};var orig=JSON.parse;JSON.parse=function(){{var r=orig.apply(this,arguments);try{{return prune(r);}}catch(e){{return r;}}}};}})();"
+            ))
+        }
+
+        "json-prune-fetch-response" => {
+            let props = arg(0);
+            let url_match = arg(2);
+            if props.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{var ks=p.split('.'),c=o;for(var i=0;i<ks.length-1;i++){{if(!c||typeof c!=='object')return;c=c[ks[i]];}}if(c&&typeof c==='object')delete c[ks[ks.length-1]];}});return o;}};var of=window.fetch;if(!of)return;window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(urlF&&u.indexOf(urlF)===-1)return res;var origJson=res.json.bind(res);res.json=function(){{return origJson().then(prune);}};return res;}});}};}})();"
+            ))
+        }
+
+        "json-prune-xhr-response" => {
+            let props = arg(0);
+            let url_match = arg(2);
+            if props.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{var ks=p.split('.'),c=o;for(var i=0;i<ks.length-1;i++){{if(!c||typeof c!=='object')return;c=c[ks[i]];}}if(c&&typeof c==='object')delete c[ks[ks.length-1]];}});return o;}};var open=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{this._renoUrl=String(u||'');return open.apply(this,arguments);}};var desc=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseText');if(desc&&desc.get){{Object.defineProperty(XMLHttpRequest.prototype,'responseText',{{get:function(){{var txt=desc.get.call(this);if(!urlF||String(this._renoUrl||'').indexOf(urlF)!==-1){{try{{return JSON.stringify(prune(JSON.parse(txt)));}}catch(e){{}}}}return txt;}}}});}}}})();"
+            ))
+        }
+
+        "prevent-settimeout" | "no-settimeout-if" | "nostif" => {
+            let needle = arg(0);
+            let delay = arg(1);
+            Some(format!(
+                "(function(){{var n={needle:?},d={delay:?};var orig=window.setTimeout;window.setTimeout=function(fn,ms){{var s=String(fn||'');if((!n||s.indexOf(n)!==-1)&&(!d||String(ms)===d))return 0;return orig.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "prevent-setinterval" | "no-setinterval-if" | "nosiif" => {
+            let needle = arg(0);
+            let delay = arg(1);
+            Some(format!(
+                "(function(){{var n={needle:?},d={delay:?};var orig=window.setInterval;window.setInterval=function(fn,ms){{var s=String(fn||'');if((!n||s.indexOf(n)!==-1)&&(!d||String(ms)===d))return 0;return orig.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "adjust-settimeout" | "nano-settimeout-booster" => {
+            let needle = arg(0);
+            let boost = arg(2);
+            let factor: f64 = boost.parse().unwrap_or(0.05);
+            Some(format!(
+                "(function(){{var n={needle:?},f={factor};var orig=window.setTimeout;window.setTimeout=function(fn,ms){{if(!n||String(fn||'').indexOf(n)!==-1){{ms=Math.max(1,Math.floor((ms||0)*f));}}return orig.call(this,fn,ms);}};}})();"
+            ))
+        }
+
+        "adjust-setinterval" | "nano-setinterval-booster" => {
+            let needle = arg(0);
+            let boost = arg(2);
+            let factor: f64 = boost.parse().unwrap_or(0.05);
+            Some(format!(
+                "(function(){{var n={needle:?},f={factor};var orig=window.setInterval;window.setInterval=function(fn,ms){{if(!n||String(fn||'').indexOf(n)!==-1){{ms=Math.max(1,Math.floor((ms||0)*f));}}return orig.call(this,fn,ms);}};}})();"
+            ))
+        }
+
+        "prevent-addeventlistener" | "addEventListener-defuser" | "aeld" => {
+            let ev_type = arg(0);
+            let pattern = arg(1);
+            Some(format!(
+                "(function(){{var t={ev_type:?},p={pattern:?};var orig=EventTarget.prototype.addEventListener;EventTarget.prototype.addEventListener=function(type,fn){{if((!t||String(type).indexOf(t)!==-1)&&(!p||String(fn||'').indexOf(p)!==-1))return;return orig.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "prevent-fetch" | "no-fetch-if" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{var n={needle:?};var orig=window.fetch;if(!orig)return;window.fetch=function(inp){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');if(!n||u.indexOf(n)!==-1)return Promise.resolve(new Response('',{{status:200}}));return orig.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "prevent-xhr" | "no-xhr-if" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{var n={needle:?};var open=XMLHttpRequest.prototype.open,send=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){{this._renoBlk=!n||String(u||'').indexOf(n)!==-1;return open.apply(this,arguments);}};XMLHttpRequest.prototype.send=function(){{if(this._renoBlk)return;return send.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "prevent-window-open" | "nowoif" | "window.open-defuser" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{var n={needle:?};var orig=window.open;window.open=function(u){{if(!n||String(u||'').indexOf(n)!==-1)return null;return orig.apply(this,arguments);}};}})();"
+            ))
+        }
+
+        "noeval" | "prevent-eval-if" | "noeval-if" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{var n={needle:?};var orig=window.eval;window.eval=function(s){{if(!n||String(s||'').indexOf(n)!==-1)return;return orig.call(window,s);}};}})();"
+            ))
+        }
+
+        "set-local-storage-item" => {
+            let k = arg(0);
+            let v = arg(1);
+            if k.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{try{{localStorage.setItem({k:?},{v:?});}}catch(e){{}}}})();"
+            ))
+        }
+
+        "set-session-storage-item" => {
+            let k = arg(0);
+            let v = arg(1);
+            if k.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{try{{sessionStorage.setItem({k:?},{v:?});}}catch(e){{}}}})();"
+            ))
+        }
+
+        "set-cookie" | "set-cookie-reload" => {
+            let k = arg(0);
+            let v = arg(1);
+            if k.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{try{{document.cookie={k:?}+'='+{v:?}+'; path=/';}}catch(e){{}}}})();"
+            ))
+        }
+
+        "cookie-remover" | "remove-cookie" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{try{{var n={needle:?};document.cookie.split(';').forEach(function(c){{var k=c.split('=')[0].trim();if(k&&(!n||k.indexOf(n)!==-1)){{document.cookie=k+'=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';}}}});}}catch(e){{}}}})();"
+            ))
+        }
+
+        "hide-in-shadow-dom" => {
+            let sel = arg(0);
+            if sel.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var sel={sel:?};var orig=Element.prototype.attachShadow;Element.prototype.attachShadow=function(){{var root=orig.apply(this,arguments);var st=document.createElement('style');st.textContent=sel+'{{display:none!important;}}';root.appendChild(st);return root;}};}})();"
+            ))
+        }
+
         _ => None,
     }
 }
@@ -70,18 +282,109 @@ pub const WEBRTC_GUARD_JS: &str = r#"(function(){try{var noop=function(){throw n
 
 pub const NO_FLOC_JS: &str = r#"(function(){try{if(document&&'interestCohort'in document){document.interestCohort=function(){return Promise.reject(new Error('Blocked by RenoAdblock'));};}if(document&&'browsingTopics'in document){document.browsingTopics=function(){return Promise.resolve([]);};}}catch(e){}})();"#;
 
-/// Builds `<style>` + `<script>` payload to inject before `</head>` (or start of `<body>`) in HTML documents.
+const PREVENT_BAB_SCRIPTLET: &str = r#"(function(){var noop=function(){};window.blockAdBlock=window.fuckAdBlock={on:function(d,f){if(!d&&typeof f==='function')setTimeout(f,1);return this;},onDetected:function(){return this;},onNotDetected:function(f){if(typeof f==='function')setTimeout(f,1);return this;},check:noop,emitEvent:noop,clearEvent:noop,setOption:noop};})();"#;
+
+const POPADS_SCRIPTLET: &str = r#"(function(){try{Object.defineProperty(window,'PopAds',{value:{},writable:false});Object.defineProperty(window,'popns',{value:'popns',writable:false});}catch(e){}})();"#;
+
+const DISABLE_NEWTAB_JS: &str = r#"(function(){document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[target="_blank"]');if(a)a.removeAttribute('target');},true);})();"#;
+
+const DIR_STRING_JS: &str = r#"(function(){try{var s=String.prototype.match;window.adblock=false;}catch(e){}})();"#;
+
+/// Lightweight Procedural ExtendedCSS engine supporting `:has-text(...)`, `:contains(...)`,
+/// `:-abp-contains(...)`, `:upward(...)`, `:matches-css(...)`, `:xpath(...)`, `:remove()`,
+/// and `:-abp-has(...)` with live MutationObserver support for dynamic SPAs.
+fn render_procedural_extended_css(rules: &[String]) -> Option<String> {
+    if rules.is_empty() {
+        return None;
+    }
+    let capped: Vec<&String> = rules.iter().take(120).collect();
+    let json_rules = serde_json::to_string(&capped).ok()?;
+    Some(format!(
+        r#"(function(){{
+  var RULES={json_rules};
+  function evalRule(raw){{
+    var removeNode=false;
+    var r=raw.trim();
+    if(r.endsWith(':remove()')){{removeNode=true;r=r.slice(0,-9).trim();}}
+    var upward=null;
+    var upM=r.match(/:upward\(([^)]+)\)$/);
+    if(upM){{upward=upM[1].trim();r=r.slice(0,upM.index).trim();}}
+    var nodes=[];
+    var xpM=r.match(/^:xpath\((.+)\)$/);
+    if(xpM){{
+      try{{
+        var it=document.evaluate(xpM[1],document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);
+        for(var i=0;i<it.snapshotLength;i++)nodes.push(it.snapshotItem(i));
+      }}catch(e){{}}
+    }} else {{
+      var textM=r.match(/^(.*?)(?::has-text|:-abp-contains|:contains)\((.+)\)$/);
+      var cssM=!textM&&r.match(/^(.*?):matches-css\(([^:]+):([^)]+)\)$/);
+      var hasM=!textM&&!cssM&&r.match(/^(.*?):-abp-has\((.+)\)$/);
+      if(textM){{
+        var base=textM[1].trim()||'*', needle=textM[2].trim().replace(/^['"]|['"]$/g,'');
+        var re=null;
+        if(needle.startsWith('/')&&needle.lastIndexOf('/')>0){{
+          var end=needle.lastIndexOf('/');
+          try{{re=new RegExp(needle.slice(1,end),needle.slice(end+1));}}catch(e){{}}
+        }}
+        try{{
+          document.querySelectorAll(base).forEach(function(el){{
+            var txt=el.textContent||'';
+            if(re?re.test(txt):txt.indexOf(needle)!==-1)nodes.push(el);
+          }});
+        }}catch(e){{}}
+      }} else if(cssM){{
+        var base2=cssM[1].trim()||'*', prop=cssM[2].trim(), val=cssM[3].trim();
+        try{{
+          document.querySelectorAll(base2).forEach(function(el){{
+            var cs=getComputedStyle(el).getPropertyValue(prop);
+            if(cs&&cs.indexOf(val)!==-1)nodes.push(el);
+          }});
+        }}catch(e){{}}
+      }} else if(hasM){{
+        var base3=hasM[1].trim()||'*', inner=hasM[2].trim();
+        try{{
+          document.querySelectorAll(base3).forEach(function(el){{
+            if(el.querySelector(inner))nodes.push(el);
+          }});
+        }}catch(e){{}}
+      }} else {{
+        try{{document.querySelectorAll(r).forEach(function(el){{nodes.push(el);}});}}catch(e){{}}
+      }}
+    }}
+    nodes.forEach(function(el){{
+      var target=el;
+      if(upward){{
+        var n=parseInt(upward,10);
+        if(!isNaN(n)){{for(var k=0;k<n&&target&&target.parentElement;k++)target=target.parentElement;}}
+        else if(target.closest){{target=target.closest(upward);}}
+      }}
+      if(!target||!target.style)return;
+      if(removeNode){{target.remove();}}
+      else{{target.style.setProperty('display','none','important');}}
+    }});
+  }}
+  var timer=null;
+  function runAll(){{RULES.forEach(evalRule);}}
+  function schedule(){{if(timer)return;timer=setTimeout(function(){{timer=null;runAll();}},120);}}
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',runAll);else runAll();
+  new MutationObserver(schedule).observe(document.documentElement||document,{{childList:true,subtree:true}});
+}})();"#
+    ))
+}
+
+/// Builds `<style>` + `<script>` payload to inject before `</head>` in HTML documents.
 pub fn build_html_injection_payload(
     cosmetic: &CosmeticResult,
     block_webrtc: bool,
     block_topics: bool,
+    enable_extended_css: bool,
 ) -> Option<String> {
     let mut out = String::new();
 
-    // 1. CSS Element Hiding + Extended CSS injections
+    // 1. Standard CSS Element Hiding + Extended CSS style injections
     let mut css = String::new();
     if !cosmetic.hide_selectors.is_empty() {
-        // Chunk selectors in groups of 64 so a single invalid selector cannot invalidate the entire sheet
         for chunk in cosmetic.hide_selectors.chunks(64) {
             let clean: Vec<&str> = chunk
                 .iter()
@@ -107,7 +410,7 @@ pub fn build_html_injection_payload(
         out.push_str("</style>");
     }
 
-    // 2. Privacy & anti-adblock scriptlets
+    // 2. Privacy, anti-adblock scriptlets, and Procedural ExtendedCSS runtime
     let mut js = String::new();
     if block_webrtc {
         js.push_str(WEBRTC_GUARD_JS);
@@ -119,10 +422,19 @@ pub fn build_html_injection_payload(
     }
     for call in &cosmetic.scriptlets {
         if let Some(rendered) = render_scriptlet(call)
-            && !rendered.contains("</script") {
-                js.push_str(&rendered);
-                js.push('\n');
-            }
+            && !rendered.contains("</script")
+        {
+            js.push_str(&rendered);
+            js.push('\n');
+        }
+    }
+    if enable_extended_css
+        && !cosmetic.procedural_selectors.is_empty()
+        && let Some(ext_js) = render_procedural_extended_css(&cosmetic.procedural_selectors)
+        && !ext_js.contains("</script")
+    {
+        js.push_str(&ext_js);
+        js.push('\n');
     }
 
     if !js.is_empty() {

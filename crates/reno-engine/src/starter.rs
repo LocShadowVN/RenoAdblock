@@ -1,15 +1,24 @@
 /// Curated offline starter protection list shipped inside RenoAdblock so ad-blocking,
-/// tracker blocking, URL parameter stripping, and cosmetic filtering work immediately
-/// even before online filter lists (EasyList, EasyPrivacy, AdGuard) are downloaded.
-pub const BUILTIN_STARTER_RULES: &str = r#"! Title: RenoAdblock Built-in Starter Shield
-! Description: Offline baseline rules for ads, trackers, telemetry, miners, and cosmetic hiding
+/// tracker blocking, surrogate redirects, URL parameter stripping, scriptlets, and cosmetic
+/// filtering work immediately even before online lists (EasyList, EasyPrivacy, AdGuard) download.
+pub const BUILTIN_STARTER_RULES: &str = r#"! Title: RenoAdblock Built-in Starter Shield v1.0
+! Description: Offline baseline rules for ads, trackers, surrogates, telemetry, miners, and cosmetic hiding
+
+! === Surrogate Redirects (Anti-Adblock Safe Defusers) ===
+||pagead2.googlesyndication.com/pagead/js/adsbygoogle.js$script,redirect=googlesyndication-adsbygoogle
+||google-analytics.com/analytics.js$script,redirect=google-analytics-analytics
+||ssl.google-analytics.com/ga.js$script,redirect=google-analytics-ga
+||googletagmanager.com/gtm.js$script,redirect=googletagmanager-gtm
+||sb.scorecardresearch.com/beacon.js$script,redirect=scorecardresearch-beacon
+||c.amazon-adsystem.com/aax2/apstag.js$script,redirect=amazon-apstag
+||imasdk.googleapis.com/js/sdkloader/ima3.js$script,redirect=google-ima3
+||static.doubleclick.net/instream/ad_status.js$script,redirect=doubleclick-instream-ad-status
 
 ! === Major Ad Networks ===
 ||doubleclick.net^
 ||googlesyndication.com^
 ||googleadservices.com^
 ||adservice.google.com^
-||pagead2.googlesyndication.com^
 ||tpc.googlesyndication.com^
 ||securepubads.g.doubleclick.net^
 ||adnxs.com^
@@ -163,6 +172,8 @@ pub const BUILTIN_STARTER_RULES: &str = r#"! Title: RenoAdblock Built-in Starter
 ||metrics.icloud.com^
 ||telemetry.mozilla.org^
 ||incoming.telemetry.mozilla.org^
+||discord.com/api/*/science$xhr
+||discordapp.com/api/*/science$xhr
 ||sentry.io^$third-party
 ||bugsnag.com^$third-party
 
@@ -179,7 +190,6 @@ pub const BUILTIN_STARTER_RULES: &str = r#"! Title: RenoAdblock Built-in Starter
 ! === Generic Ad Path Patterns ===
 /ads/banner*$image,script,subdocument
 /adserver/*$third-party
-/pagead/js/adsbygoogle.js
 /pixel.gif?$third-party,image
 /tracking/beacon$third-party
 
@@ -189,7 +199,7 @@ $removeparam=gclid
 $removeparam=msclkid
 $removeparam=/^utm_/
 
-! === Cosmetic Element Hiding ===
+! === Cosmetic Element Hiding & Scriptlets ===
 ##.adsbygoogle
 ##ins.adsbygoogle
 ##div[id^="google_ads_iframe"]
@@ -202,6 +212,13 @@ $removeparam=/^utm_/
 ##.sponsored-ad
 ##[data-ad-slot]
 ##[data-google-query-id]
+youtube.com##ytd-ad-slot-renderer
+youtube.com##ytd-in-feed-ad-layout-renderer
+youtube.com##.ytp-ad-overlay-container
+youtube.com##.ytp-ad-text-overlay
+youtube.com#%#//scriptlet('json-prune', 'adPlacements playerAds adSlots')
+youtube.com#%#//scriptlet('json-prune-fetch-response', 'adPlacements playerAds adSlots', '', '/youtubei/v1/player')
+youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.adPlacements', 'undefined')
 
 ! === Essential Compatibility Exceptions ===
 @@||accounts.google.com^$document

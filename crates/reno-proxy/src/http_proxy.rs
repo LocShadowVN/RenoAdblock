@@ -1,16 +1,18 @@
-use crate::html::{inject_into_html_response, is_html_content_type};
-use crate::responses::build_blocked_response;
+use crate::html::transform_response_body;
+use crate::responses::{build_blocked_response, build_redirect_response};
 use crate::stealth::{apply_request_stealth, apply_response_stealth};
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use http::header::{
-    HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, HOST,
-    PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, UPGRADE,
+    HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
+    HOST, PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use parking_lot::RwLock;
 use reno_core::{AppConfig, FilterAction, Protocol, RequestLogEntry, TelemetryHub};
 use reno_engine::{
@@ -20,6 +22,7 @@ use reno_engine::{
 use reno_tls::CertAuthority;
 use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use thiserror::Error;
@@ -46,6 +49,7 @@ pub struct ProxyRuntime {
     pub ca: Arc<CertAuthority>,
     pub telemetry: Arc<TelemetryHub>,
     pub upstream_tls: Arc<rustls::ClientConfig>,
+    pub auto_pinning_bypass: RwLock<HashSet<String>>,
 }
 
 impl ProxyRuntime {
@@ -62,6 +66,7 @@ impl ProxyRuntime {
             ca,
             telemetry,
             upstream_tls,
+            auto_pinning_bypass: RwLock::new(HashSet::new()),
         })
     }
 
@@ -79,6 +84,7 @@ impl ProxyRuntime {
             ca,
             telemetry,
             upstream_tls,
+            auto_pinning_bypass: RwLock::new(HashSet::new()),
         })
     }
 
@@ -91,6 +97,28 @@ impl ProxyRuntime {
 
     pub fn update_config(&self, new_config: AppConfig) {
         *self.config.write() = new_config;
+    }
+
+    pub fn record_pinning_bypass(&self, host: &str) {
+        let norm = normalize_host(host);
+        if !norm.is_empty() {
+            self.auto_pinning_bypass.write().insert(norm);
+        }
+    }
+
+    pub fn is_auto_pinning_bypassed(&self, host: &str) -> bool {
+        let norm = normalize_host(host);
+        self.auto_pinning_bypass.read().contains(&norm)
+    }
+
+    pub fn list_auto_pinning_bypassed(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.auto_pinning_bypass.read().iter().cloned().collect();
+        list.sort();
+        list
+    }
+
+    pub fn clear_auto_pinning_bypass(&self) {
+        self.auto_pinning_bypass.write().clear();
     }
 }
 
@@ -106,7 +134,7 @@ fn build_upstream_tls_client(extra_root_der: Option<Vec<u8>>) -> Arc<rustls::Cli
         .expect("rustls protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(cfg)
 }
 
@@ -118,7 +146,7 @@ struct ParsedHttpRequest {
     keep_alive: bool,
 }
 
-/// Starts the HTTP/HTTPS filtering proxy on `bind_addr`, stopping cleanly when `shutdown_rx` turns true.
+/// Starts the HTTP/HTTPS (HTTP/1.1 + HTTP/2) filtering proxy on `bind_addr`.
 pub async fn run_http_proxy(
     bind_addr: SocketAddr,
     runtime: Arc<ProxyRuntime>,
@@ -127,7 +155,7 @@ pub async fn run_http_proxy(
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| ProxyError::Bind(bind_addr.to_string(), e))?;
-    info!("RenoAdblock HTTP/HTTPS proxy listening on {bind_addr}");
+    info!("RenoAdblock HTTP/HTTPS (H1+H2) proxy listening on {bind_addr}");
 
     loop {
         tokio::select! {
@@ -210,35 +238,38 @@ async fn handle_connect_stream(
 
     // Pre-handshake domain blocking (works in BOTH SNI-only and full HTTPS MITM modes!)
     if cfg.protection_enabled
-        && let Some(matched) = engine.check_domain(&norm_host) {
-            runtime.telemetry.record_event(
-                RequestLogEntry {
-                    id: 0,
-                    timestamp: Utc::now(),
-                    action: FilterAction::Blocked,
-                    protocol: Protocol::Https,
-                    method: "CONNECT".to_string(),
-                    host: norm_host.clone(),
-                    url: format!("https://{norm_host}:{port}/"),
-                    resource_type: "connect".to_string(),
-                    matched_rule: Some(matched.raw.clone()),
-                    filter_list: Some(matched.filter_list.clone()),
-                    stealth_actions: Vec::new(),
-                    saved_bytes: ResourceType::Script.estimated_saved_bytes(),
-                },
-                false,
-            );
-            let resp = Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .header("x-renoadblock", "blocked")
-                .body(Full::new(Bytes::from_static(b"Blocked by RenoAdblock")))
-                .unwrap();
-            write_http_response(&mut stream, resp, false).await?;
-            return Ok(());
-        }
+        && let Some(matched) = engine.check_domain(&norm_host)
+    {
+        runtime.telemetry.record_event(
+            RequestLogEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                action: FilterAction::Blocked,
+                protocol: Protocol::Https,
+                method: "CONNECT".to_string(),
+                host: norm_host.clone(),
+                url: format!("https://{norm_host}:{port}/"),
+                resource_type: "connect".to_string(),
+                matched_rule: Some(matched.raw.clone()),
+                filter_list: Some(matched.filter_list.clone()),
+                stealth_actions: Vec::new(),
+                saved_bytes: ResourceType::Script.estimated_saved_bytes(),
+            },
+            false,
+        );
+        let resp = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("x-renoadblock", "blocked")
+            .body(Full::new(Bytes::from_static(b"Blocked by RenoAdblock")))
+            .unwrap();
+        write_http_response(&mut stream, resp, false).await?;
+        return Ok(());
+    }
 
+    let auto_pinned = cfg.proxy.auto_pinning_bypass && runtime.is_auto_pinning_bypassed(&norm_host);
     let should_mitm = cfg.protection_enabled
         && cfg.proxy.https_filtering
+        && !auto_pinned
         && !is_https_bypassed(&norm_host, &cfg.proxy.https_bypass_domains)
         && !engine.is_allowlisted(&norm_host, None);
 
@@ -250,13 +281,23 @@ async fn handle_connect_stream(
     stream.flush().await.map_err(|e| e.to_string())?;
 
     if should_mitm {
-        serve_https_mitm(stream, norm_host, port, runtime).await
+        serve_https_mitm(
+            stream,
+            norm_host,
+            port,
+            cfg.proxy.http2_enabled,
+            cfg.proxy.auto_pinning_bypass,
+            runtime,
+        )
+        .await
     } else {
         runtime.telemetry.record_event(
             RequestLogEntry {
                 id: 0,
                 timestamp: Utc::now(),
-                action: if cfg.protection_enabled {
+                action: if auto_pinned {
+                    FilterAction::PinningBypassed
+                } else if cfg.protection_enabled {
                     FilterAction::Bypassed
                 } else {
                     FilterAction::Allowed
@@ -265,8 +306,16 @@ async fn handle_connect_stream(
                 method: "CONNECT".to_string(),
                 host: norm_host.clone(),
                 url: format!("https://{norm_host}:{port}/"),
-                resource_type: "tunnel".to_string(),
-                matched_rule: None,
+                resource_type: if auto_pinned {
+                    "pinning-tunnel".to_string()
+                } else {
+                    "tunnel".to_string()
+                },
+                matched_rule: if auto_pinned {
+                    Some("Auto cert-pinning bypass".to_string())
+                } else {
+                    None
+                },
                 filter_list: None,
                 stealth_actions: Vec::new(),
                 saved_bytes: 0,
@@ -285,37 +334,90 @@ async fn serve_https_mitm(
     client_stream: TcpStream,
     host: String,
     port: u16,
+    enable_h2: bool,
+    auto_pinning_bypass: bool,
     runtime: Arc<ProxyRuntime>,
 ) -> Result<(), String> {
     let server_cfg = runtime
         .ca
-        .server_config_for_host(&host)
+        .server_config_for_host_with_alpn(&host, enable_h2)
         .map_err(|e| e.to_string())?;
     let acceptor = TlsAcceptor::from(server_cfg);
-    let mut tls_stream = acceptor
-        .accept(client_stream)
-        .await
-        .map_err(|e| format!("TLS accept for {host}: {e}"))?;
-
-    let mut read_buf = BytesMut::with_capacity(8192);
-    loop {
-        let Some(req) = read_http_request(&mut tls_stream, &mut read_buf).await? else {
-            return Ok(());
-        };
-        let keep_alive = req.keep_alive;
-        let resp = process_filtered_request(
-            req,
-            Arc::clone(&runtime),
-            Protocol::Https,
-            Some((host.clone(), port)),
-        )
-        .await;
-        write_http_response(&mut tls_stream, resp, keep_alive).await?;
-        if !keep_alive {
-            let _ = tls_stream.shutdown().await;
-            return Ok(());
+    let tls_stream = match acceptor.accept(client_stream).await {
+        Ok(s) => s,
+        Err(e) => {
+            let err_str = e.to_string();
+            if auto_pinning_bypass && looks_like_cert_pinning_rejection(&err_str) {
+                runtime.record_pinning_bypass(&host);
+                runtime.telemetry.record_event(
+                    RequestLogEntry {
+                        id: 0,
+                        timestamp: Utc::now(),
+                        action: FilterAction::PinningBypassed,
+                        protocol: Protocol::Https,
+                        method: "TLS".to_string(),
+                        host: host.clone(),
+                        url: format!("https://{host}:{port}/"),
+                        resource_type: "cert-pinning".to_string(),
+                        matched_rule: Some("Learned cert-pinned host (bypassed on retry)".into()),
+                        filter_list: Some("Auto Pinning Guard".into()),
+                        stealth_actions: Vec::new(),
+                        saved_bytes: 0,
+                    },
+                    false,
+                );
+                debug!("Auto-learned cert-pinning bypass for {host}: {err_str}");
+            }
+            return Err(format!("TLS accept for {host}: {err_str}"));
         }
-    }
+    };
+
+    let io = TokioIo::new(tls_stream);
+    let target = Arc::new((host, port));
+
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let rt_inner = Arc::clone(&runtime);
+        let tgt = Arc::clone(&target);
+        async move {
+            let (parts, body) = req.into_parts();
+            let req_bytes = body
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            let parsed = ParsedHttpRequest {
+                method: parts.method,
+                target: parts
+                    .uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string()),
+                headers: parts.headers,
+                body: req_bytes,
+                keep_alive: true,
+            };
+            Ok::<_, std::convert::Infallible>(
+                process_filtered_request(parsed, rt_inner, Protocol::Https, Some((*tgt).clone()))
+                    .await,
+            )
+        }
+    });
+
+    AutoServerBuilder::new(TokioExecutor::new())
+        .serve_connection(io, svc)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn looks_like_cert_pinning_rejection(err_msg: &str) -> bool {
+    let low = err_msg.to_ascii_lowercase();
+    low.contains("certificateunknown")
+        || low.contains("unknownca")
+        || low.contains("badcertificate")
+        || low.contains("accessdenied")
+        || low.contains("received fatal alert")
+        || low.contains("certificate_unknown")
+        || low.contains("unknown_ca")
 }
 
 async fn read_http_request<S>(
@@ -439,7 +541,6 @@ where
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|_| format!("Invalid hex chunk size: {size_str}"))?;
         if size == 0 {
-            // Drain trailing CRLF
             while buf.len() < 2 {
                 if stream.read_buf(buf).await.map_err(|e| e.to_string())? == 0 {
                     break;
@@ -460,7 +561,7 @@ where
             }
         }
         out.extend_from_slice(&buf.split_to(size));
-        let _ = buf.split_to(2); // CRLF
+        let _ = buf.split_to(2);
     }
     Ok(Bytes::from(out))
 }
@@ -621,7 +722,13 @@ async fn process_filtered_request(
 
     let cfg = runtime.config.read().clone();
     let engine = Arc::clone(&runtime.engine.read());
-    let ctx = RequestContext::new(&full_url, &host, source_host.as_deref(), resource_type);
+    let ctx = RequestContext::with_method(
+        &full_url,
+        &host,
+        source_host.as_deref(),
+        resource_type,
+        method.as_str(),
+    );
 
     // 1. Block ping/beacon telemetry if Stealth block_beacons is enabled
     if cfg.protection_enabled
@@ -635,6 +742,7 @@ async fn process_filtered_request(
             filter_list: "Stealth Mode".to_string(),
             important: false,
             empty: true,
+            redirect: None,
         };
         runtime.telemetry.record_event(
             RequestLogEntry {
@@ -656,28 +764,55 @@ async fn process_filtered_request(
         return build_blocked_response(resource_type, &host, &rule);
     }
 
-    // 2. Network rule filtering (EasyList / EasyPrivacy / AdGuard / User Rules)
-    if cfg.protection_enabled
-        && let NetworkDecision::Blocked { rule } = engine.check_network(&ctx) {
-            runtime.telemetry.record_event(
-                RequestLogEntry {
-                    id: 0,
-                    timestamp: Utc::now(),
-                    action: FilterAction::Blocked,
-                    protocol,
-                    method: method.to_string(),
-                    host: host.clone(),
-                    url: full_url.clone(),
-                    resource_type: resource_type.label().to_string(),
-                    matched_rule: Some(rule.raw.clone()),
-                    filter_list: Some(rule.filter_list.clone()),
-                    stealth_actions: Vec::new(),
-                    saved_bytes: resource_type.estimated_saved_bytes(),
-                },
-                false,
-            );
-            return build_blocked_response(resource_type, &host, &rule);
+    // 2. Network rule filtering & `$redirect` surrogate substitution
+    if cfg.protection_enabled {
+        match engine.check_network(&ctx) {
+            NetworkDecision::Redirected {
+                rule,
+                resource_name,
+            } => {
+                runtime.telemetry.record_event(
+                    RequestLogEntry {
+                        id: 0,
+                        timestamp: Utc::now(),
+                        action: FilterAction::Redirected,
+                        protocol,
+                        method: method.to_string(),
+                        host: host.clone(),
+                        url: full_url.clone(),
+                        resource_type: resource_type.label().to_string(),
+                        matched_rule: Some(rule.raw.clone()),
+                        filter_list: Some(rule.filter_list.clone()),
+                        stealth_actions: vec![format!("Surrogate:{resource_name}")],
+                        saved_bytes: resource_type.estimated_saved_bytes(),
+                    },
+                    false,
+                );
+                return build_redirect_response(&resource_name, &rule);
+            }
+            NetworkDecision::Blocked { rule } => {
+                runtime.telemetry.record_event(
+                    RequestLogEntry {
+                        id: 0,
+                        timestamp: Utc::now(),
+                        action: FilterAction::Blocked,
+                        protocol,
+                        method: method.to_string(),
+                        host: host.clone(),
+                        url: full_url.clone(),
+                        resource_type: resource_type.label().to_string(),
+                        matched_rule: Some(rule.raw.clone()),
+                        filter_list: Some(rule.filter_list.clone()),
+                        stealth_actions: Vec::new(),
+                        saved_bytes: resource_type.estimated_saved_bytes(),
+                    },
+                    false,
+                );
+                return build_blocked_response(resource_type, &host, &rule);
+            }
+            NetworkDecision::Allowed { .. } => {}
         }
+    }
 
     // 3. Tracking URL parameter stripping ($removeparam + Stealth Mode)
     let mut effective_pq = path_and_query;
@@ -688,23 +823,32 @@ async fn process_filtered_request(
     if cfg.protection_enabled {
         let strip_builtin = cfg.stealth.enabled && cfg.stealth.strip_tracking_params;
         if let Some((cleaned, removed_params)) = engine.clean_url(&ctx, strip_builtin)
-            && let Ok(parsed) = url::Url::parse(&cleaned) {
-                effective_pq = match parsed.query() {
-                    Some(q) => format!("{}?{q}", parsed.path()),
-                    None => parsed.path().to_string(),
-                };
-                effective_url = cleaned;
-                modified_privacy = true;
-                stealth_actions.push(format!("Params(-{})", removed_params.len()));
-            }
+            && let Ok(parsed) = url::Url::parse(&cleaned)
+        {
+            effective_pq = match parsed.query() {
+                Some(q) => format!("{}?{q}", parsed.path()),
+                None => parsed.path().to_string(),
+            };
+            effective_url = cleaned;
+            modified_privacy = true;
+            stealth_actions.push(format!("Params(-{})", removed_params.len()));
+        }
     }
 
-    // 4. Prepare outbound request with Stealth Mode headers
+    // 4. Compute AdGuard response directives ($csp, $responseheader, $replace)
+    let directives = if cfg.protection_enabled {
+        engine.response_directives(&ctx)
+    } else {
+        Default::default()
+    };
+
+    // 5. Prepare outbound request with Stealth Mode headers (preserving gzip/deflate/br/zstd!)
     req.headers.remove("proxy-connection");
     req.headers.remove(PROXY_AUTHORIZATION);
     req.headers.remove(TRANSFER_ENCODING);
-    req.headers
-        .insert(CONNECTION, HeaderValue::from_static("close"));
+    req.headers.remove(CONNECTION);
+    req.headers.remove("keep-alive");
+    req.headers.remove("te");
 
     if cfg.protection_enabled {
         let hdr_actions = apply_request_stealth(&mut req.headers, &cfg.stealth, ctx.is_third_party);
@@ -714,41 +858,31 @@ async fn process_filtered_request(
         }
     }
 
-    let wants_cosmetic = cfg.protection_enabled
-        && cfg.stealth.enabled
-        && cfg.stealth.cosmetic_filtering
-        && resource_type == ResourceType::Document;
-    if wants_cosmetic {
-        req.headers
-            .insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+    // We now natively support gzip, deflate, Brotli (br), and Zstandard (zstd)!
+    if req.headers.contains_key(ACCEPT_ENCODING) {
+        req.headers.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br, zstd"),
+        );
     }
 
-    let uri: Uri = effective_pq.parse().unwrap_or_else(|_| Uri::from_static("/"));
-    let mut out_req = Request::builder().method(method.clone()).uri(uri);
-    for (k, v) in &req.headers {
-        out_req = out_req.header(k, v);
-    }
-    if !req.headers.contains_key(HOST) {
-        let host_hdr = if (protocol == Protocol::Https && port == 443)
-            || (protocol == Protocol::Http && port == 80)
-        {
-            host.clone()
-        } else {
-            format!("{host}:{port}")
-        };
-        out_req = out_req.header(HOST, host_hdr);
-    }
-
-    let out_req = match out_req.body(Full::new(req.body)) {
-        Ok(r) => r,
-        Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-
-    // 5. Forward upstream
+    // 6. Forward upstream (HTTP/1.1 or HTTP/2 automatically over ALPN)
     let upstream_resp = match protocol {
-        Protocol::Http => send_upstream_http(&host, port, out_req).await,
+        Protocol::Http => {
+            send_upstream_http(&host, port, method.clone(), &effective_pq, &req.headers, req.body)
+                .await
+        }
         Protocol::Https => {
-            send_upstream_https(&host, port, out_req, Arc::clone(&runtime.upstream_tls)).await
+            send_upstream_https(
+                &host,
+                port,
+                method.clone(),
+                &effective_pq,
+                &req.headers,
+                req.body,
+                Arc::clone(&runtime.upstream_tls),
+            )
+            .await
         }
         Protocol::Dns => Err("Invalid protocol".to_string()),
     };
@@ -764,44 +898,88 @@ async fn process_filtered_request(
         Err(e) => return text_error(StatusCode::BAD_GATEWAY, &format!("Upstream body error: {e}")),
     };
 
-    // 6. Response Stealth Mode (3P Set-Cookie stripping)
-    if cfg.protection_enabled
-        && let Some(tag) =
+    // Strip hop-by-hop headers (critical for HTTP/2 compatibility!)
+    resp_parts.headers.remove(TRANSFER_ENCODING);
+    resp_parts.headers.remove(CONNECTION);
+    resp_parts.headers.remove("keep-alive");
+    resp_parts.headers.remove("proxy-connection");
+    resp_parts.headers.remove("upgrade");
+
+    // 7. Apply `$responseheader` stripping & `$csp` policy injection
+    let mut csp_applied = false;
+    if cfg.protection_enabled {
+        for hdr_name in &directives.strip_headers {
+            if let Ok(hn) = HeaderName::from_bytes(hdr_name.as_bytes())
+                && resp_parts.headers.remove(hn).is_some()
+            {
+                modified_privacy = true;
+                stealth_actions.push(format!("StripHdr:{hdr_name}"));
+            }
+        }
+        for (policy, _list) in &directives.csp_policies {
+            if let Ok(val) = HeaderValue::from_str(policy) {
+                resp_parts.headers.append(CONTENT_SECURITY_POLICY, val);
+                csp_applied = true;
+                stealth_actions.push("CSP".to_string());
+            }
+        }
+
+        // Response Stealth Mode (3P Set-Cookie stripping + optional 1P Cookie TTL cap)
+        if let Some(tag) =
             apply_response_stealth(&mut resp_parts.headers, &cfg.stealth, ctx.is_third_party)
         {
             modified_privacy = true;
             stealth_actions.push(tag.to_string());
         }
-
-    // 7. HTML Cosmetic Filtering & Privacy Scriptlet Injection
-    let mut cosmetic_injected = false;
-    if cfg.protection_enabled
-        && cfg.stealth.enabled
-        && cfg.stealth.cosmetic_filtering
-        && is_html_content_type(&resp_parts.headers)
-    {
-        let cosmetic = engine.cosmetic_for_host(&host, &effective_url);
-        if !cosmetic.elemhide_disabled
-            && let Some(payload) = build_html_injection_payload(
-                &cosmetic,
-                cfg.stealth.block_webrtc_leak,
-                cfg.stealth.send_gpc,
-            )
-                && let Some(modified_body) =
-                    inject_into_html_response(&mut resp_parts.headers, body_bytes.clone(), &payload)
-                {
-                    body_bytes = modified_body;
-                    cosmetic_injected = true;
-                }
     }
 
-    resp_parts.headers.remove("transfer-encoding");
+    // 8. Apply `$replace` regex rewriting + HTML Cosmetic/Scriptlet/ExtendedCSS injection
+    //    across gzip, deflate, Brotli (`br`), and Zstandard (`zstd`)!
+    let mut body_replaced = false;
+    let mut cosmetic_injected = false;
+
+    if cfg.protection_enabled {
+        let cosmetic_payload = if cfg.stealth.enabled && cfg.stealth.cosmetic_filtering {
+            let cosmetic = engine.cosmetic_for_host(&host, &effective_url);
+            if !cosmetic.elemhide_disabled {
+                build_html_injection_payload(
+                    &cosmetic,
+                    cfg.stealth.block_webrtc_leak,
+                    cfg.stealth.send_gpc,
+                    cfg.stealth.extended_css,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(outcome) = transform_response_body(
+            &mut resp_parts.headers,
+            body_bytes.clone(),
+            &directives.replace_actions,
+            cosmetic_payload.as_deref(),
+        ) {
+            body_bytes = outcome.body;
+            body_replaced = outcome.replaced;
+            cosmetic_injected = outcome.cosmetic_injected;
+            if body_replaced {
+                stealth_actions.push("$replace".to_string());
+            }
+        }
+    }
+
     if let Ok(len_val) = HeaderValue::from_str(&body_bytes.len().to_string()) {
         resp_parts.headers.insert(CONTENT_LENGTH, len_val);
     }
 
-    let action = if cosmetic_injected {
+    let action = if body_replaced {
+        FilterAction::BodyReplaced
+    } else if cosmetic_injected {
         FilterAction::CosmeticInjected
+    } else if csp_applied {
+        FilterAction::CspInjected
     } else if modified_privacy {
         FilterAction::Modified
     } else {
@@ -818,8 +996,21 @@ async fn process_filtered_request(
             host,
             url: effective_url,
             resource_type: resource_type.label().to_string(),
-            matched_rule: None,
-            filter_list: None,
+            matched_rule: directives
+                .replace_actions
+                .first()
+                .map(|r| r.raw.clone())
+                .or_else(|| {
+                    directives
+                        .csp_policies
+                        .first()
+                        .map(|(p, _)| format!("$csp={p}"))
+                }),
+            filter_list: directives
+                .replace_actions
+                .first()
+                .map(|r| r.filter_list.clone())
+                .or_else(|| directives.csp_policies.first().map(|(_, l)| l.clone())),
             stealth_actions,
             saved_bytes: 0,
         },
@@ -832,8 +1023,29 @@ async fn process_filtered_request(
 async fn send_upstream_http(
     host: &str,
     port: u16,
-    req: Request<Full<Bytes>>,
+    method: Method,
+    pq: &str,
+    headers: &HeaderMap,
+    body: Bytes,
 ) -> Result<Response<Incoming>, String> {
+    let uri: Uri = pq.parse().unwrap_or_else(|_| Uri::from_static("/"));
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    if !headers.contains_key(HOST) {
+        let host_hdr = if port == 80 {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        builder = builder.header(HOST, host_hdr);
+    }
+    builder = builder.header(CONNECTION, "close");
+    let req = builder
+        .body(Full::new(body))
+        .map_err(|e| e.to_string())?;
+
     let stream = TcpStream::connect((host, port))
         .await
         .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?;
@@ -853,7 +1065,10 @@ async fn send_upstream_http(
 async fn send_upstream_https(
     host: &str,
     port: u16,
-    req: Request<Full<Bytes>>,
+    method: Method,
+    pq: &str,
+    headers: &HeaderMap,
+    body: Bytes,
     tls_cfg: Arc<rustls::ClientConfig>,
 ) -> Result<Response<Incoming>, String> {
     let stream = TcpStream::connect((host, port))
@@ -866,34 +1081,90 @@ async fn send_upstream_https(
         .connect(sname, stream)
         .await
         .map_err(|e| format!("TLS connect {host}:{port}: {e}"))?;
+
+    let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
     let io = TokioIo::new(tls_stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| format!("HTTPS handshake: {e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("HTTPS send: {e}"))
+
+    if negotiated_h2 {
+        let full_uri = if port == 443 {
+            format!("https://{host}{pq}")
+        } else {
+            format!("https://{host}:{port}{pq}")
+        };
+        let uri: Uri = full_uri
+            .parse()
+            .unwrap_or_else(|_| Uri::from_static("https://localhost/"));
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            // HTTP/2 uses `:authority` pseudo-header instead of `Host`
+            if k == HOST {
+                continue;
+            }
+            builder = builder.header(k, v);
+        }
+        let req = builder
+            .body(Full::new(body))
+            .map_err(|e| e.to_string())?;
+
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+            .await
+            .map_err(|e| format!("HTTP/2 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("HTTP/2 send: {e}"))
+    } else {
+        let uri: Uri = pq.parse().unwrap_or_else(|_| Uri::from_static("/"));
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            builder = builder.header(k, v);
+        }
+        if !headers.contains_key(HOST) {
+            let host_hdr = if port == 443 {
+                host.to_string()
+            } else {
+                format!("{host}:{port}")
+            };
+            builder = builder.header(HOST, host_hdr);
+        }
+        builder = builder.header(CONNECTION, "close");
+        let req = builder
+            .body(Full::new(body))
+            .map_err(|e| e.to_string())?;
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTPS H1 handshake: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("HTTPS H1 send: {e}"))
+    }
 }
 
 fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     let trimmed = authority.trim();
     if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(end) = rest.find(']') {
-            let host = &rest[..end];
-            let port = rest[end + 1..]
-                .strip_prefix(':')
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(default_port);
-            return (host.to_string(), port);
-        }
+        && let Some(end) = rest.find(']')
+    {
+        let host = &rest[..end];
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (host.to_string(), port);
+    }
     if let Some((h, p)) = trimmed.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>() {
-            return (h.to_string(), port);
-        }
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_string(), port);
+    }
     (trimmed.to_string(), default_port)
 }
 
@@ -931,7 +1202,7 @@ mod tests {
                     req.headers.get("sec-gpc").and_then(|v| v.to_str().ok()) == Some("1");
                 let has_xcd = req.headers.contains_key("x-client-data");
                 format!(
-                    "<html><head><title>OK</title></head><body>uri={}|dnt={has_dnt}|gpc={has_gpc}|xcd={has_xcd}</body></html>",
+                    "<html><head><title>OK</title></head><body>uri={}|dnt={has_dnt}|gpc={has_gpc}|xcd={has_xcd}<div class=\"ad-slot\">AD</div></body></html>",
                     req.target
                 )
             } else {
@@ -952,7 +1223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_http_proxy_blocks_ads_strips_params_and_injects_cosmetic() {
+    async fn end_to_end_http_proxy_blocks_redirects_csp_replace_and_cosmetic() {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
 
@@ -972,6 +1243,10 @@ mod tests {
         let telemetry = TelemetryHub::new(200);
         let mut builder = FilterEngineBuilder::new();
         builder.add_filter_list("Starter", BUILTIN_STARTER_RULES);
+        builder.add_filter_list(
+            "Custom",
+            "||127.0.0.1^$csp=object-src 'none'\n||127.0.0.1^$replace=/<div class=\"ad-slot\">.*?<\\/div>//i\n",
+        );
         let engine = Arc::new(builder.build());
         let cfg = AppConfig::default();
         let runtime = ProxyRuntime::new(engine, cfg, ca, Arc::clone(&telemetry));
@@ -987,19 +1262,19 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
-        // 1. Blocked ad script
+        // 1. Surrogate `$redirect` for google-analytics.com/analytics.js
         let mut s1 = TcpStream::connect(proxy_addr).await.unwrap();
         s1.write_all(
-            b"GET http://ads.doubleclick.net/banner.js HTTP/1.1\r\nHost: ads.doubleclick.net\r\nConnection: close\r\n\r\n",
+            b"GET http://google-analytics.com/analytics.js HTTP/1.1\r\nHost: google-analytics.com\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
         let mut buf1 = String::new();
         s1.read_to_string(&mut buf1).await.unwrap();
-        assert!(buf1.to_ascii_lowercase().contains("x-renoadblock: blocked"));
-        assert!(buf1.contains("Blocked by RenoAdblock"));
+        assert!(buf1.to_ascii_lowercase().contains("x-renoadblock: redirect"));
+        assert!(buf1.contains("GoogleAnalyticsObject"));
 
-        // 2. Allowed HTML page with tracking params & headers stripped + cosmetic injected
+        // 2. Allowed HTML page with tracking params stripped + $csp + $replace + cosmetic injected
         let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
         let req2 = format!(
             "GET http://{upstream_addr}/news?id=7&utm_source=ads&fbclid=xyz HTTP/1.1\r\nHost: {upstream_addr}\r\nAccept: text/html\r\nX-Client-Data: secret123\r\nConnection: close\r\n\r\n"
@@ -1008,12 +1283,13 @@ mod tests {
         let mut buf2 = String::new();
         s2.read_to_string(&mut buf2).await.unwrap();
         assert!(buf2.contains("uri=/news?id=7|dnt=true|gpc=true|xcd=false"));
+        assert!(buf2.to_ascii_lowercase().contains("content-security-policy: object-src 'none'"));
+        assert!(!buf2.contains("<div class=\"ad-slot\">AD</div>"));
         assert!(buf2.contains("data-renoadblock=\"cosmetic\""));
-        assert!(buf2.contains("data-renoadblock=\"scriptlets\""));
 
         let snap = telemetry.snapshot();
-        assert_eq!(snap.blocked_requests, 1);
-        assert_eq!(snap.cosmetic_injected, 1);
+        assert_eq!(snap.redirected_requests, 1);
+        assert_eq!(snap.body_replaced, 1);
 
         let _ = tx.send(true);
         let _ = proxy_task.await;
@@ -1021,30 +1297,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_to_end_https_mitm_filters_subpath_and_forwards_clean_request() {
+    async fn end_to_end_https_h2_mitm_and_auto_pinning_bypass() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("reno_proxy_https_{nonce}"));
+        let tmp = std::env::temp_dir().join(format!("reno_proxy_h2_{nonce}"));
         let paths = AppPaths::from_root(&tmp);
         let ca = CertAuthority::load_or_create(&paths).unwrap();
 
-        let upstream_tls_cfg = ca.server_config_for_host("127.0.0.1").unwrap();
+        // Start a real TLS upstream server speaking H2 + H1
+        let upstream_tls_cfg = ca.server_config_for_host_with_alpn("127.0.0.1", true).unwrap();
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
 
         tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(upstream_tls_cfg);
             if let Ok((tcp, _)) = upstream_listener.accept().await
-                && let Ok(tls) = acceptor.accept(tcp).await {
-                    serve_mock_upstream_once(tls, false).await;
-                }
+                && let Ok(tls) = acceptor.accept(tcp).await
+            {
+                let io = TokioIo::new(tls);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let body = format!("upstream-h2-ok:{}", req.uri().path_and_query().map(|x| x.as_str()).unwrap_or("/"));
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/plain")
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            }
         });
 
         let mut cfg = AppConfig::default();
         cfg.proxy.https_bypass_domains.clear();
         cfg.proxy.https_filtering = true;
+        cfg.proxy.http2_enabled = true;
 
         let mut b = FilterEngineBuilder::new();
         b.add_filter_list("Test", "/secret-tracker.js");
@@ -1069,6 +1361,7 @@ mod tests {
         });
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
 
+        // Open CONNECT tunnel to upstream_addr and speak HTTP/2!
         let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
         let connect_req = format!(
             "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
@@ -1078,8 +1371,7 @@ mod tests {
         tcp.write_all(connect_req.as_bytes()).await.unwrap();
         let mut hdr_buf = [0u8; 128];
         let n = tcp.read(&mut hdr_buf).await.unwrap();
-        let connect_resp = String::from_utf8_lossy(&hdr_buf[..n]);
-        assert!(connect_resp.starts_with("HTTP/1.1 200"));
+        assert!(String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 200"));
 
         let mut roots = RootCertStore::empty();
         roots
@@ -1088,39 +1380,44 @@ mod tests {
             ))
             .unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let client_tls_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
-        let connector = TlsConnector::from(client_tls_cfg);
-        let mut tls = connector
+        let mut client_tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = TlsConnector::from(Arc::new(client_tls_cfg));
+        let tls = connector
             .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
             .await
-            .expect("MITM TLS handshake must succeed");
+            .expect("H2 MITM TLS handshake must succeed");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
 
-        // 1. Blocked HTTPS sub-path inside keep-alive MITM tunnel
-        tls.write_all(
-            b"GET /secret-tracker.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        let mut resp1_buf = vec![0u8; 1024];
-        let n1 = tls.read(&mut resp1_buf).await.unwrap();
-        let resp1 = String::from_utf8_lossy(&resp1_buf[..n1]);
-        assert!(resp1.contains("Blocked by RenoAdblock"));
+        let io = TokioIo::new(tls);
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+            .await
+            .expect("HTTP/2 client handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
-        // 2. Allowed HTTPS request forwarded to real TLS upstream with fbclid stripped
-        tls.write_all(
-            b"GET /clean-page?x=1&fbclid=track HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        let mut resp2_buf = String::new();
-        tls.read_to_string(&mut resp2_buf).await.unwrap();
-        assert!(resp2_buf.contains("upstream-https-ok:/clean-page?x=1"));
+        // 1. Blocked HTTPS/H2 sub-path
+        let req1 = Request::builder()
+            .uri("https://127.0.0.1/secret-tracker.js")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let r1 = sender.send_request(req1).await.unwrap();
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&b1).contains("Blocked by RenoAdblock"));
+
+        // 2. Allowed HTTPS/H2 request forwarded over H2 with fbclid stripped
+        let req2 = Request::builder()
+            .uri("https://127.0.0.1/clean-page?x=1&fbclid=track")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let r2 = sender.send_request(req2).await.unwrap();
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&b2).contains("upstream-h2-ok:/clean-page?x=1"));
 
         let _ = tx.send(true);
         let _ = proxy_task.await;

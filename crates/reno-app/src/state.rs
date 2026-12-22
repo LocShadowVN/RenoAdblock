@@ -9,10 +9,12 @@ use reno_engine::{
     FilterEngine, FilterEngineBuilder, FilterUpdateResult, FilterUpdater, ResourceType, TestReport,
     BUILTIN_STARTER_RULES,
 };
-use reno_platform::{CaInstallReport, SystemProxyReport};
+use reno_platform::{CaInstallReport, SystemProxyReport, TrayCommand, TrayHandle};
 use reno_proxy::{ProtectionService, ServiceStatus};
 use reno_tls::CertAuthority;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -154,9 +156,11 @@ pub enum Message {
     ToggleStealthClientHints(bool),
     ToggleStealthWebRtc(bool),
     ToggleStealthCosmetic(bool),
+    ToggleStealthExtendedCss(bool),
     ToggleStealthBeacons(bool),
     ToggleStealthUserAgent(bool),
     CustomUaChanged(String),
+    SetCookieTtl(u32),
 
     // Filtering Log
     LogSearchChanged(String),
@@ -181,6 +185,9 @@ pub enum Message {
     ProxyPortChanged(String),
     DnsPortChanged(String),
     ToggleHttpsFiltering(bool),
+    ToggleHttp2(bool),
+    ToggleAutoPinningBypass(bool),
+    ClearAutoBypassed,
     ToggleDnsEnabled(bool),
     SelectDnsUpstream(DnsUpstreamChoice),
     ToggleDnsCname(bool),
@@ -193,10 +200,15 @@ pub enum Message {
     AddBypassDomain,
     RemoveBypassDomain(String),
 
-    // Settings
+    // Settings & Lifecycle
     ToggleLaunchAtStartup(bool),
     ToggleAutoSystemProxy(bool),
+    ToggleMinimizeToTray(bool),
+    ToggleAutoUpdateFilters(bool),
+    SetAutoUpdateHours(u32),
+    ExportConfigBackup,
     OpenDataFolder,
+    WindowCloseRequested(iced::window::Id),
     DismissBanner,
 }
 
@@ -238,6 +250,12 @@ pub struct RenoApp {
     pub proxy_port_input: String,
     pub dns_port_input: String,
     pub new_bypass_domain: String,
+    pub auto_bypassed_domains: Vec<String>,
+
+    // System tray & scheduled auto-update
+    pub tray: Option<TrayHandle>,
+    pub tray_rx: Option<Receiver<TrayCommand>>,
+    pub last_auto_update_check: Option<Instant>,
 
     // Toast/Banner feedback
     pub status_banner: Option<(bool, String)>, // (is_error, message)
@@ -273,7 +291,12 @@ impl RenoApp {
         let proxy_port_input = config.proxy.port.to_string();
         let dns_port_input = config.dns.port.to_string();
 
-        let app = Self {
+        let (tray, tray_rx) = match TrayHandle::spawn(config.protection_enabled, system_proxy_enabled) {
+            Some((h, rx)) => (Some(h), Some(rx)),
+            None => (None, None),
+        };
+
+        let mut app = Self {
             paths,
             config,
             service,
@@ -304,10 +327,15 @@ impl RenoApp {
             proxy_port_input,
             dns_port_input,
             new_bypass_domain: String::new(),
+            auto_bypassed_domains: Vec::new(),
+            tray,
+            tray_rx,
+            last_auto_update_check: None,
             status_banner: None,
         };
 
-        (app, Task::none())
+        let startup_task = app.maybe_schedule_auto_update();
+        (app, startup_task)
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -327,13 +355,64 @@ impl RenoApp {
                     self.stats = self.service.telemetry().snapshot();
                 }
                 self.service_status = self.service.status();
+                self.auto_bypassed_domains = self.service.auto_bypassed_domains();
                 if !self.log_paused && self.page == Page::Log {
                     self.refresh_log();
+                }
+
+                // Drain System Tray commands
+                let mut tray_cmds = Vec::new();
+                if let Some(rx) = &self.tray_rx {
+                    while let Ok(cmd) = rx.try_recv() {
+                        tray_cmds.push(cmd);
+                    }
+                }
+                let mut tasks = Vec::new();
+                for cmd in tray_cmds {
+                    match cmd {
+                        TrayCommand::ShowWindow => {
+                            tasks.push(iced::window::oldest().and_then(|id| {
+                                Task::batch([
+                                    iced::window::minimize(id, false),
+                                    iced::window::gain_focus(id),
+                                ])
+                            }));
+                        }
+                        TrayCommand::ToggleProtection => {
+                            let next = !self.config.protection_enabled;
+                            tasks.push(self.update(Message::ToggleProtection(next)));
+                        }
+                        TrayCommand::ToggleSystemProxy => {
+                            let next = !self.system_proxy_enabled;
+                            tasks.push(self.update(Message::ToggleSystemProxy(next)));
+                        }
+                        TrayCommand::UpdateFilters => {
+                            tasks.push(self.update(Message::UpdateAllFilters));
+                        }
+                        TrayCommand::Quit => {
+                            self.cleanup_on_exit();
+                            return iced::exit();
+                        }
+                    }
+                }
+
+                // Periodic background filter auto-update check (every 30 minutes)
+                let check_due = self
+                    .last_auto_update_check
+                    .map(|t| t.elapsed() >= std::time::Duration::from_secs(1800))
+                    .unwrap_or(true);
+                if check_due {
+                    tasks.push(self.maybe_schedule_auto_update());
+                }
+
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             Message::ToggleProtection(on) => {
                 self.config.protection_enabled = on;
                 self.sync_config();
+                self.sync_tray();
             }
             Message::ToggleSystemProxy(on) => {
                 let res: Result<SystemProxyReport, _> = if on {
@@ -349,6 +428,7 @@ impl RenoApp {
                         self.system_proxy_enabled = rep.enabled;
                         self.system_proxy_note = Some(rep.message.clone());
                         self.status_banner = Some((false, rep.message));
+                        self.sync_tray();
                     }
                     Err(e) => {
                         self.status_banner = Some((true, e.to_string()));
@@ -527,6 +607,10 @@ impl RenoApp {
                 self.config.stealth.cosmetic_filtering = v;
                 self.sync_config();
             }
+            Message::ToggleStealthExtendedCss(v) => {
+                self.config.stealth.extended_css = v;
+                self.sync_config();
+            }
             Message::ToggleStealthBeacons(v) => {
                 self.config.stealth.block_beacons = v;
                 self.sync_config();
@@ -537,6 +621,10 @@ impl RenoApp {
             }
             Message::CustomUaChanged(ua) => {
                 self.config.stealth.custom_user_agent = ua;
+                self.sync_config();
+            }
+            Message::SetCookieTtl(mins) => {
+                self.config.stealth.cookie_ttl_minutes = mins;
                 self.sync_config();
             }
 
@@ -635,6 +723,19 @@ impl RenoApp {
             Message::ToggleHttpsFiltering(v) => {
                 self.config.proxy.https_filtering = v;
                 self.sync_config();
+            }
+            Message::ToggleHttp2(v) => {
+                self.config.proxy.http2_enabled = v;
+                self.sync_config();
+            }
+            Message::ToggleAutoPinningBypass(v) => {
+                self.config.proxy.auto_pinning_bypass = v;
+                self.sync_config();
+            }
+            Message::ClearAutoBypassed => {
+                self.service.clear_auto_bypassed_domains();
+                self.auto_bypassed_domains.clear();
+                self.status_banner = Some((false, "Cleared learned cert-pinning bypass list.".into()));
             }
             Message::ToggleDnsEnabled(v) => {
                 self.config.dns.enabled = v;
@@ -736,10 +837,38 @@ impl RenoApp {
                 self.config.proxy.auto_system_proxy = v;
                 self.save_config();
             }
+            Message::ToggleMinimizeToTray(v) => {
+                self.config.ui.minimize_to_tray = v;
+                self.save_config();
+            }
+            Message::ToggleAutoUpdateFilters(v) => {
+                self.config.ui.auto_update_filters = v;
+                self.save_config();
+            }
+            Message::SetAutoUpdateHours(hours) => {
+                self.config.ui.auto_update_hours = hours;
+                self.save_config();
+            }
+            Message::ExportConfigBackup => match self.paths.export_backup(&self.config) {
+                Ok(path) => {
+                    self.status_banner = Some((
+                        false,
+                        format!("Configuration backup exported to {}", path.display()),
+                    ));
+                }
+                Err(e) => self.status_banner = Some((true, e.to_string())),
+            },
             Message::OpenDataFolder => {
                 if let Err(e) = reno_platform::open_path_in_file_manager(&self.paths.data_dir) {
                     self.status_banner = Some((true, e.to_string()));
                 }
+            }
+            Message::WindowCloseRequested(id) => {
+                if self.config.ui.minimize_to_tray && self.tray.is_some() {
+                    return iced::window::minimize(id, true);
+                }
+                self.cleanup_on_exit();
+                return iced::exit();
             }
             Message::DismissBanner => {
                 self.status_banner = None;
@@ -747,6 +876,47 @@ impl RenoApp {
         }
 
         Task::none()
+    }
+
+    fn sync_tray(&self) {
+        if let Some(tray) = &self.tray {
+            tray.update_state(self.config.protection_enabled, self.system_proxy_enabled);
+        }
+    }
+
+    fn cleanup_on_exit(&self) {
+        self.service.stop();
+        if self.system_proxy_enabled || self.config.proxy.auto_system_proxy {
+            let _ = reno_platform::disable_system_proxy();
+        }
+    }
+
+    fn maybe_schedule_auto_update(&mut self) -> Task<Message> {
+        self.last_auto_update_check = Some(Instant::now());
+        if !self.config.ui.auto_update_filters || self.updating_filters {
+            return Task::none();
+        }
+        let max_age = chrono::Duration::hours(i64::from(self.config.ui.auto_update_hours.max(1)));
+        let now = Utc::now();
+        let stale: Vec<FilterSubscription> = self
+            .config
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && !s.builtin)
+            .filter(|s| match s.last_updated {
+                None => true,
+                Some(dt) => now.signed_duration_since(dt) >= max_age,
+            })
+            .cloned()
+            .collect();
+
+        if stale.is_empty() {
+            return Task::none();
+        }
+
+        self.updating_filters = true;
+        let paths = self.paths.clone();
+        Task::perform(run_filter_updates(paths, stale), Message::FiltersUpdated)
     }
 
     fn refresh_log(&mut self) {

@@ -81,6 +81,14 @@ impl ProtectionService {
         self.dns.cache_len()
     }
 
+    pub fn auto_bypassed_domains(&self) -> Vec<String> {
+        self.runtime.list_auto_pinning_bypassed()
+    }
+
+    pub fn clear_auto_bypassed_domains(&self) {
+        self.runtime.clear_auto_pinning_bypass();
+    }
+
     pub fn status(&self) -> ServiceStatus {
         self.status.lock().clone()
     }

@@ -90,6 +90,21 @@ impl AppPaths {
         fs::rename(&tmp_path, &path)?;
         Ok(())
     }
+
+    pub fn export_backup(&self, cfg: &AppConfig) -> Result<PathBuf, StorageError> {
+        self.ensure_dirs()?;
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let out = self.data_dir.join(format!("renoadblock-backup-{ts}.toml"));
+        let content = toml::to_string_pretty(cfg)?;
+        fs::write(&out, content)?;
+        Ok(out)
+    }
+
+    pub fn import_backup(&self, backup_path: &Path) -> Result<AppConfig, StorageError> {
+        let raw = fs::read_to_string(backup_path)?;
+        let cfg = toml::from_str(&raw)?;
+        Ok(cfg)
+    }
 }
 
 #[cfg(test)]
