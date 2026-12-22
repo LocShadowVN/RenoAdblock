@@ -5,7 +5,7 @@
 //!
 //! Skips cleanly during normal offline `cargo test --workspace` runs when `RENO_LIVE_E2E` is not set.
 
-use reno_core::{AppConfig, AppPaths, DnsBlockMode, DnsUpstream, TelemetryHub};
+use reno_core::{AppConfig, AppPaths, DnsBlockMode, DnsUpstream, LogFilter, TelemetryHub};
 use reno_engine::{
     FilterEngineBuilder, FilterUpdater, RequestContext, ResourceType, BUILTIN_STARTER_RULES,
 };
@@ -227,13 +227,35 @@ async fn live_internet_reachability_blocking_and_ci_scorecard() {
                 ));
             }
             Err(e) => {
-                // CONNECT 403 rejection manifests as proxy tunnel error in reqwest — also a block!
-                let es = e.to_string();
-                if es.contains("403") || es.contains("unsuccessful tunnel") {
+                // Fast-path CONNECT 403 domain blocks (1 ms) manifest as proxy tunnel errors in reqwest.
+                // Verify both the debug error chain AND RenoAdblock's own telemetry log!
+                let host = url::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToString::to_string))
+                    .unwrap_or_default();
+                let logged_block = if host.is_empty() {
+                    None
+                } else {
+                    telemetry
+                        .log
+                        .query(LogFilter::BlockedOnly, &host, 5)
+                        .into_iter()
+                        .next()
+                };
+                let dbg = format!("{e:?}").to_ascii_lowercase();
+                if let Some(entry) = logged_block {
+                    blocked_ok += 1;
+                    let list = entry.filter_list.unwrap_or_else(|| "Filter".into());
+                    block_rows.push((
+                        label,
+                        "BLOCKED",
+                        format!("CONNECT 403 ({list}, {ms} ms)"),
+                    ));
+                } else if dbg.contains("403") || dbg.contains("tunnel") || dbg.contains("unsuccessful") {
                     blocked_ok += 1;
                     block_rows.push((label, "BLOCKED", format!("CONNECT 403 ({ms} ms)")));
                 } else {
-                    block_rows.push((label, "ERROR", format!("{ms} ms: {es}")));
+                    block_rows.push((label, "ERROR", format!("{ms} ms: {e}")));
                 }
             }
         }

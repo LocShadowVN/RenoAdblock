@@ -195,6 +195,7 @@ mod windows {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     struct MibTcpRowOwnerPid {
         dw_state: u32,
         dw_local_addr: u32,
@@ -281,7 +282,7 @@ mod windows {
         if 4 + count * row_size > buf.len() {
             return None;
         }
-        let rows_ptr = unsafe { buf.as_ptr().add(4) as *const MibTcpRowOwnerPid };
+        let rows_ptr = unsafe { buf.as_ptr().add(4).cast::<MibTcpRowOwnerPid>() };
         for i in 0..count {
             let row = unsafe { std::ptr::read_unaligned(rows_ptr.add(i)) };
             let loc_p = u16::from_be((row.dw_local_port & 0xFFFF) as u16);

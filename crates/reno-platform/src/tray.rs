@@ -2,7 +2,7 @@
 //! - Linux: Pure-Rust D-Bus StatusNotifierItem (`ksni`) — zero GTK main-loop conflicts.
 //! - Windows & macOS: Native OS tray icon (`tray-icon`).
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -92,6 +92,7 @@ fn render_shield_pixels(active: bool, argb_order: bool) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 mod platform_tray {
     use super::*;
+    use std::sync::mpsc::Sender;
     use ksni::blocking::TrayMethods;
     use ksni::menu::StandardItem;
     use ksni::{Icon, MenuItem, ToolTip, Tray};
