@@ -115,13 +115,13 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             rule::horizontal(1).style(theme::divider_style(mode)),
             row![
                 column![
-                    text(tr(lang, "Minimize to System Tray on Close", "Thu gọn xuống khay hệ thống khi đóng cửa sổ"))
+                    text(tr(lang, "Run in Background on Close (Dock / Tray)", "Chạy nền khi đóng cửa sổ (Thu gọn xuống Dock / Khay)"))
                         .size(14)
                         .color(t.fg),
                     text(tr(
                         lang,
-                        "Keeps ad-blocking & DNS running silently in the background when you close the main window.",
-                        "Giữ bộ lọc quảng cáo & DNS chạy ngầm ổn định khi đóng cửa sổ chính."
+                        "Keeps ad-blocking & DNS running in the background when you click Close (X). Use 'Quit App' in sidebar to exit.",
+                        "Giữ chặn quảng cáo & DNS chạy ngầm khi bấm đóng cửa sổ (X). Dùng nút 'Thoát hẳn' ở thanh bên khi muốn tắt hẳn."
                     ))
                     .size(12)
                     .color(t.fg_muted),
@@ -208,7 +208,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_press(Message::ResetStats),
                 space::horizontal(),
                 text(format!(
-                    "RenoAdblock v1.0.2 • Pure Rust • iced 0.14 • {}",
+                    "RenoAdblock v1.0.3 • Pure Rust • iced 0.14 • {}",
                     reno_platform::platform_name()
                 ))
                 .size(12)

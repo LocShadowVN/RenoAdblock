@@ -1,6 +1,7 @@
 mod chart;
 mod i18n;
 mod icons;
+mod single_instance;
 mod state;
 mod theme;
 mod views;
@@ -25,6 +26,13 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--headless") {
         return run_headless();
+    }
+
+    let paths = AppPaths::discover();
+    let _ = paths.ensure_dirs();
+    if single_instance::try_activate_existing(&paths) {
+        tracing::info!("RenoAdblock is already running — brought existing window to front.");
+        return Ok(());
     }
 
     iced::application(RenoApp::boot, RenoApp::update, views::root_view)
@@ -124,7 +132,7 @@ fn run_headless() -> anyhow::Result<()> {
         service.start_or_restart(&config);
 
         tracing::info!(
-            "RenoAdblock v1.0.2 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
+            "RenoAdblock v1.0.3 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
             config.proxy.bind_addr,
             config.proxy.port,
             config.dns.bind_addr,

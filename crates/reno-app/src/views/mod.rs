@@ -216,8 +216,13 @@ fn build_sidebar(
             .on_press(Message::SetLanguage(next_lang)),
         ]
         .spacing(8),
+        button(text(tr(lang, "Quit App", "Thoát hẳn")).size(12))
+            .padding([7, 10])
+            .width(Length::Fill)
+            .style(theme::danger_button_style(mode))
+            .on_press(Message::QuitApp),
         text(format!(
-            "v1.0.2 • {}",
+            "v1.0.3 • {}",
             reno_platform::platform_name()
         ))
         .size(11)

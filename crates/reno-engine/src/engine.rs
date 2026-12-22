@@ -33,7 +33,9 @@ pub struct TestReport {
 
 #[derive(Default)]
 pub struct FilterEngineBuilder {
-    pure_domains: HashMap<String, (String, String)>,
+    list_names: Vec<String>,
+    list_name_ids: HashMap<String, u16>,
+    pure_domains: HashMap<String, u16>,
     network_rules: Vec<NetworkRule>,
     cosmetic_rules: Vec<CosmeticRule>,
     allowlist_domains: HashSet<String>,
@@ -60,17 +62,23 @@ impl FilterEngineBuilder {
     }
 
     pub fn add_filter_list(&mut self, list_name: &str, content: &str) -> usize {
+        let list_id = if let Some(&id) = self.list_name_ids.get(list_name) {
+            id
+        } else {
+            let id = u16::try_from(self.list_names.len()).unwrap_or(u16::MAX);
+            if usize::from(id) == self.list_names.len() {
+                self.list_names.push(list_name.to_string());
+                self.list_name_ids.insert(list_name.to_string(), id);
+            }
+            id
+        };
         let mut added = 0usize;
         for line in content.lines() {
             if let Some(parsed) = parse_filter_line(line, list_name) {
                 added += 1;
                 match parsed {
-                    ParsedRule::PureDomainBlock {
-                        domain,
-                        raw,
-                        filter_list,
-                    } => {
-                        self.pure_domains.entry(domain).or_insert((raw, filter_list));
+                    ParsedRule::PureDomainBlock { domain, .. } => {
+                        self.pure_domains.entry(domain).or_insert(list_id);
                     }
                     ParsedRule::Network(rule) => {
                         self.network_rules.push(*rule);
@@ -108,13 +116,15 @@ impl FilterEngineBuilder {
         let mut replace_rules = Vec::new();
         let mut responseheader_rules = Vec::new();
 
-        for rule in self.network_rules {
+        for mut rule in self.network_rules {
             if rule.is_badfilter {
                 continue;
             }
             if !rule.is_exception && badfilter_keys.contains(&rule.canonical_key) {
                 continue;
             }
+            rule.canonical_key.clear();
+            rule.canonical_key.shrink_to_fit();
             if rule.csp.is_some() {
                 if rule.is_exception {
                     exception_rules.push(rule);
@@ -213,6 +223,7 @@ impl FilterEngineBuilder {
         };
 
         FilterEngine {
+            list_names: self.list_names,
             pure_domains,
             blocking_rules,
             blocking_index,
@@ -288,7 +299,8 @@ impl RuleIndex {
 }
 
 pub struct FilterEngine {
-    pure_domains: HashMap<String, (String, String)>,
+    list_names: Vec<String>,
+    pure_domains: HashMap<String, u16>,
     blocking_rules: Vec<NetworkRule>,
     blocking_index: RuleIndex,
     exception_rules: Vec<NetworkRule>,
@@ -381,10 +393,14 @@ impl FilterEngine {
         }
 
         for anc in host_ancestors(&host) {
-            if let Some((raw, list)) = self.pure_domains.get(anc) {
+            if let Some(&list_id) = self.pure_domains.get(anc) {
                 return Some(MatchedRule {
-                    raw: raw.clone(),
-                    filter_list: list.clone(),
+                    raw: format!("||{anc}^"),
+                    filter_list: self
+                        .list_names
+                        .get(usize::from(list_id))
+                        .cloned()
+                        .unwrap_or_default(),
                     important: false,
                     empty: false,
                     redirect: None,
@@ -519,10 +535,14 @@ impl FilterEngine {
         }
 
         for anc in host_ancestors(&ctx.host) {
-            if let Some((raw, list)) = self.pure_domains.get(anc) {
+            if let Some(&list_id) = self.pure_domains.get(anc) {
                 return Some(MatchedRule {
-                    raw: raw.clone(),
-                    filter_list: list.clone(),
+                    raw: format!("||{anc}^"),
+                    filter_list: self
+                        .list_names
+                        .get(usize::from(list_id))
+                        .cloned()
+                        .unwrap_or_default(),
                     important: false,
                     empty: false,
                     redirect: None,

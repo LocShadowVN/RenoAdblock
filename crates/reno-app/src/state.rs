@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::single_instance::{self, SingleInstanceGuard, WakeupReceiver};
 use chrono::Utc;
 use iced::widget::text_editor;
 use iced::Task;
@@ -212,6 +214,8 @@ pub enum Message {
     ExportConfigBackup,
     OpenDataFolder,
     WindowCloseRequested(iced::window::Id),
+    WakeupWindow(bool),
+    QuitApp,
     DismissBanner,
 }
 
@@ -257,9 +261,11 @@ pub struct RenoApp {
     pub new_bypass_domain: String,
     pub auto_bypassed_domains: Vec<String>,
 
-    // System tray & scheduled auto-update
+    // System tray, single-instance lock & scheduled auto-update
     pub tray: Option<TrayHandle>,
     pub tray_rx: Option<Receiver<TrayCommand>>,
+    pub _instance_guard: Option<SingleInstanceGuard>,
+    pub wakeup_rx: Option<WakeupReceiver>,
     pub last_auto_update_check: Option<Instant>,
 
     // Toast/Banner feedback
@@ -322,6 +328,10 @@ impl RenoApp {
             Some((h, rx)) => (Some(h), Some(rx)),
             None => (None, None),
         };
+        let (instance_guard, wakeup_rx) = match single_instance::start_listener(&paths) {
+            Some((g, rx)) => (Some(g), Some(rx)),
+            None => (None, None),
+        };
 
         let mut app = Self {
             paths,
@@ -359,13 +369,18 @@ impl RenoApp {
             auto_bypassed_domains: Vec::new(),
             tray,
             tray_rx,
+            _instance_guard: instance_guard,
+            wakeup_rx: wakeup_rx.clone(),
             last_auto_update_check: None,
             status_banner: None,
         };
 
         let rebuild_task = app.spawn_engine_rebuild();
         let update_task = app.maybe_schedule_auto_update();
-        (app, Task::batch([rebuild_task, update_task]))
+        let wakeup_task = wakeup_rx
+            .map(|rx| Task::perform(single_instance::wait_next_wakeup(rx), Message::WakeupWindow))
+            .unwrap_or_else(Task::none);
+        (app, Task::batch([rebuild_task, update_task, wakeup_task]))
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -940,9 +955,41 @@ impl RenoApp {
                 }
             }
             Message::WindowCloseRequested(id) => {
-                if self.config.ui.minimize_to_tray && self.tray.is_some() {
+                if self.config.ui.minimize_to_tray {
+                    self.status_banner = Some((
+                        false,
+                        tr(
+                            self.config.ui.language,
+                            "Minimized to background — ad-blocking stays active. Click 'Quit App' in the sidebar to exit completely.",
+                            "Đã thu gọn chạy nền — chặn quảng cáo vẫn hoạt động. Bấm 'Thoát hẳn' ở thanh bên nếu muốn tắt hoàn toàn.",
+                        )
+                        .to_string(),
+                    ));
                     return iced::window::minimize(id, true);
                 }
+                self.cleanup_on_exit();
+                return iced::exit();
+            }
+            Message::WakeupWindow(alive) => {
+                if !alive {
+                    return Task::none();
+                }
+                let focus_task = iced::window::oldest().and_then(|id| {
+                    Task::batch([
+                        iced::window::minimize(id, false),
+                        iced::window::gain_focus(id),
+                    ])
+                });
+                let next_listen = self
+                    .wakeup_rx
+                    .clone()
+                    .map(|rx| {
+                        Task::perform(single_instance::wait_next_wakeup(rx), Message::WakeupWindow)
+                    })
+                    .unwrap_or_else(Task::none);
+                return Task::batch([focus_task, next_listen]);
+            }
+            Message::QuitApp => {
                 self.cleanup_on_exit();
                 return iced::exit();
             }
