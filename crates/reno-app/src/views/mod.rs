@@ -226,7 +226,7 @@ fn build_sidebar(
         ]
         .spacing(8),
         text(format!(
-            "v1.0.0 • {}",
+            "v1.0.1 • {}",
             reno_platform::platform_name()
         ))
         .size(11)

@@ -140,6 +140,7 @@ pub enum Message {
     UpdateAllFilters,
     UpdateSingleFilter(String),
     FiltersUpdated(Vec<FilterUpdateResult>),
+    EngineRebuilt(Arc<FilterEngine>, Vec<(String, usize)>),
     NewFilterNameChanged(String),
     NewFilterUrlChanged(String),
     AddCustomFilter,
@@ -235,6 +236,7 @@ pub struct RenoApp {
     pub filter_category: FilterCategoryTab,
     pub filter_search: String,
     pub updating_filters: bool,
+    pub rebuilding_engine: bool,
     pub new_filter_name: String,
     pub new_filter_url: String,
 
@@ -267,11 +269,26 @@ impl RenoApp {
         let _ = paths.ensure_dirs();
         let mut config = paths.load_config().unwrap_or_default();
 
-        let engine = build_engine_from_config(&paths, &mut config);
+        // Migrate legacy oversized URLHaus full-URL list (27 MB) to compact domain list (<500 KB)
+        for sub in &mut config.subscriptions {
+            if sub.id == "urlhaus-malware"
+                && sub.url.ends_with("urlhaus-filter-online.txt")
+            {
+                sub.url =
+                    "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt"
+                        .to_string();
+                sub.last_updated = None;
+                let _ = std::fs::remove_file(paths.filter_cache_file(&sub.id));
+            }
+        }
+
+        // Boot INSTANTLY (<50ms) with built-in starter rules so the window opens immediately;
+        // full cached EasyList/EasyPrivacy/AdGuard lists compile asynchronously in a background thread!
+        let starter_engine = build_starter_engine(&config);
         let ca = CertAuthority::load_or_create(&paths).expect("initialize local Root CA");
         let ca_fingerprint = ca.fingerprint_sha256();
         let telemetry = TelemetryHub::new(5_000);
-        let service = ProtectionService::new(engine, config.clone(), ca, telemetry);
+        let service = ProtectionService::new(starter_engine, config.clone(), ca, telemetry);
         service.start_or_restart(&config);
 
         let mut system_proxy_enabled = false;
@@ -315,6 +332,7 @@ impl RenoApp {
             filter_category: FilterCategoryTab::All,
             filter_search: String::new(),
             updating_filters: false,
+            rebuilding_engine: false,
             new_filter_name: String::new(),
             new_filter_url: String::new(),
             user_rules_editor,
@@ -334,8 +352,9 @@ impl RenoApp {
             status_banner: None,
         };
 
-        let startup_task = app.maybe_schedule_auto_update();
-        (app, startup_task)
+        let rebuild_task = app.spawn_engine_rebuild();
+        let update_task = app.maybe_schedule_auto_update();
+        (app, Task::batch([rebuild_task, update_task]))
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -461,7 +480,8 @@ impl RenoApp {
                 if let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == id) {
                     sub.enabled = enabled;
                 }
-                self.rebuild_engine_and_save();
+                self.save_config();
+                return self.spawn_engine_rebuild();
             }
             Message::UpdateAllFilters => {
                 if !self.updating_filters {
@@ -511,18 +531,27 @@ impl RenoApp {
                         }
                     }
                 }
-                self.rebuild_engine_and_save();
+                self.save_config();
                 let msg = if err_count == 0 {
-                    format!(
-                        "Updated {ok_count} filter list(s). Active rules: {}.",
-                        self.stats.active_rules
-                    )
+                    format!("Downloaded {ok_count} filter list(s). Compiling rules in background...")
                 } else {
                     format!(
-                        "Updated {ok_count} list(s), {err_count} failed (cached/built-in rules remain active)."
+                        "Downloaded {ok_count} list(s), {err_count} failed. Compiling rules in background..."
                     )
                 };
                 self.status_banner = Some((err_count > 0, msg));
+                return self.spawn_engine_rebuild();
+            }
+            Message::EngineRebuilt(engine, counts) => {
+                self.rebuilding_engine = false;
+                for (id, cnt) in counts {
+                    if let Some(sub) = self.config.subscriptions.iter_mut().find(|s| s.id == id) {
+                        sub.rule_count = cnt;
+                    }
+                }
+                self.service.reload_engine(engine);
+                self.stats = self.service.telemetry().snapshot();
+                self.save_config();
             }
             Message::NewFilterNameChanged(s) => self.new_filter_name = s,
             Message::NewFilterUrlChanged(s) => self.new_filter_url = s,
@@ -563,7 +592,8 @@ impl RenoApp {
                 self.config
                     .subscriptions
                     .retain(|s| !(s.id == id && s.category == FilterCategory::Custom));
-                self.rebuild_engine_and_save();
+                self.save_config();
+                return self.spawn_engine_rebuild();
             }
 
             // Stealth Mode
@@ -657,16 +687,18 @@ impl RenoApp {
                             text_editor::Content::with_text(&self.config.user_rules);
                     }
                     self.config.allowlist.retain(|d| d != &norm);
-                    self.rebuild_engine_and_save();
+                    self.save_config();
                     self.status_banner = Some((false, format!("Added block rule: {rule}")));
+                    return self.spawn_engine_rebuild();
                 }
             }
             Message::QuickAllowDomain(host) => {
                 let norm = reno_engine::normalize_host(&host);
                 if !norm.is_empty() && !self.config.allowlist.contains(&norm) {
                     self.config.allowlist.push(norm.clone());
-                    self.rebuild_engine_and_save();
+                    self.save_config();
                     self.status_banner = Some((false, format!("Added {norm} to Allowlist")));
+                    return self.spawn_engine_rebuild();
                 }
             }
 
@@ -676,14 +708,9 @@ impl RenoApp {
             }
             Message::SaveUserRules => {
                 self.config.user_rules = self.user_rules_editor.text();
-                self.rebuild_engine_and_save();
-                self.status_banner = Some((
-                    false,
-                    format!(
-                        "User rules compiled & reloaded ({} active rules).",
-                        self.stats.active_rules
-                    ),
-                ));
+                self.save_config();
+                self.status_banner = Some((false, "Compiling updated user rules...".into()));
+                return self.spawn_engine_rebuild();
             }
             Message::NewAllowDomainChanged(s) => self.new_allow_domain = s,
             Message::AddAllowDomain => {
@@ -691,12 +718,14 @@ impl RenoApp {
                 if !norm.is_empty() && !self.config.allowlist.contains(&norm) {
                     self.config.allowlist.push(norm);
                     self.new_allow_domain.clear();
-                    self.rebuild_engine_and_save();
+                    self.save_config();
+                    return self.spawn_engine_rebuild();
                 }
             }
             Message::RemoveAllowDomain(dom) => {
                 self.config.allowlist.retain(|d| d != &dom);
-                self.rebuild_engine_and_save();
+                self.save_config();
+                return self.spawn_engine_rebuild();
             }
             Message::TesterUrlChanged(s) => self.tester_url = s,
             Message::TesterPageHostChanged(s) => self.tester_page_host = s,
@@ -936,12 +965,38 @@ impl RenoApp {
         self.save_config();
     }
 
-    fn rebuild_engine_and_save(&mut self) {
-        let engine = build_engine_from_config(&self.paths, &mut self.config);
-        self.service.reload_engine(engine);
-        self.stats = self.service.telemetry().snapshot();
-        self.save_config();
+    fn spawn_engine_rebuild(&mut self) -> Task<Message> {
+        self.rebuilding_engine = true;
+        let paths = self.paths.clone();
+        let cfg = self.config.clone();
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let mut cfg_mut = cfg;
+                    let engine = build_engine_from_config(&paths, &mut cfg_mut);
+                    let counts: Vec<(String, usize)> = cfg_mut
+                        .subscriptions
+                        .iter()
+                        .map(|s| (s.id.clone(), s.rule_count))
+                        .collect();
+                    (engine, counts)
+                })
+                .await
+                .unwrap_or_else(|_| (Arc::new(FilterEngineBuilder::new().build()), Vec::new()))
+            },
+            |(engine, counts)| Message::EngineRebuilt(engine, counts),
+        )
     }
+}
+
+fn build_starter_engine(cfg: &AppConfig) -> Arc<FilterEngine> {
+    let mut builder = FilterEngineBuilder::new();
+    builder.add_allowlist(&cfg.allowlist);
+    builder.add_filter_list("RenoAdblock Built-in Shield", BUILTIN_STARTER_RULES);
+    if !cfg.user_rules.trim().is_empty() {
+        builder.add_filter_list("User Rules", &cfg.user_rules);
+    }
+    Arc::new(builder.build())
 }
 
 pub fn build_engine_from_config(paths: &AppPaths, cfg: &mut AppConfig) -> Arc<FilterEngine> {

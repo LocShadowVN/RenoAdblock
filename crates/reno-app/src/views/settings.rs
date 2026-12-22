@@ -208,7 +208,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_press(Message::ResetStats),
                 space::horizontal(),
                 text(format!(
-                    "RenoAdblock v1.0.0 • Pure Rust • iced 0.14 • {}",
+                    "RenoAdblock v1.0.1 • Pure Rust • iced 0.14 • {}",
                     reno_platform::platform_name()
                 ))
                 .size(12)

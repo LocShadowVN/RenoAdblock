@@ -312,6 +312,15 @@ pub struct FilterEngine {
     stats: EngineStats,
 }
 
+impl std::fmt::Debug for FilterEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilterEngine")
+            .field("total_rules", &self.stats.total_rules)
+            .field("cosmetic_rules", &self.stats.cosmetic_rules)
+            .finish()
+    }
+}
+
 impl FilterEngine {
     pub fn stats(&self) -> &EngineStats {
         &self.stats
@@ -1141,5 +1150,31 @@ news.example##article:has-text(Sponsored):upward(1)
 
         let yt = engine.cosmetic_for_host("www.youtube.com", "https://www.youtube.com/watch?v=1");
         assert!(yt.scriptlets.iter().any(|s| s.name == "json-prune"));
+    }
+
+    #[test]
+    fn plain_slash_paths_are_not_compiled_as_slow_regexes() {
+        let rules = "/ads/banner/\n/tracking/pixel/\n/ads[0-9]+\\.js/\n";
+        let mut b = FilterEngineBuilder::new();
+        b.add_filter_list("EasyPrivacySample", rules);
+        let engine = b.build();
+
+        assert!(engine
+            .check_network(&RequestContext::new(
+                "https://site.example/ads/banner/top.png",
+                "site.example",
+                Some("site.example"),
+                ResourceType::Image,
+            ))
+            .is_blocked());
+        assert!(engine
+            .check_network(&RequestContext::new(
+                "https://site.example/ads42.js",
+                "site.example",
+                Some("site.example"),
+                ResourceType::Script,
+            ))
+            .is_blocked());
+        assert_eq!(engine.blocking_index.fallback.len(), 1);
     }
 }

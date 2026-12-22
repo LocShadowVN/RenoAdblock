@@ -1,7 +1,28 @@
 use crate::domain::normalize_host;
 use crate::types::{ResourceType, ScriptletCall};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::sync::OnceLock;
+
+fn compile_bounded_regex(expr: &str) -> Option<Regex> {
+    if expr.len() > 256 {
+        return None;
+    }
+    RegexBuilder::new(expr)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .ok()
+}
+
+/// Distinguishes genuine regex rules (`/ads[0-9]+\.js/`) from common plain path substrings (`/ads/banner/`).
+fn is_likely_regex_body(inner: &str) -> bool {
+    inner.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\' | b'[' | b']' | b'(' | b')' | b'{' | b'}' | b'+' | b'?' | b'^' | b'$' | b'|'
+        )
+    }) || inner.contains(".*")
+}
 
 fn empty_match_regex() -> Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -141,7 +162,7 @@ pub enum ParsedRule {
 
 pub fn parse_filter_line(raw_line: &str, filter_list: &str) -> Option<ParsedRule> {
     let line = raw_line.trim();
-    if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+    if line.is_empty() || line.len() > 1024 || line.starts_with('!') || line.starts_with('[') {
         return None;
     }
 
@@ -676,11 +697,14 @@ fn parse_replace_spec(val: &str) -> Option<ReplaceSpec> {
     } else {
         format!("(?{prefix}){pat}")
     };
-    let regex = Regex::new(&expr).ok()?;
+    let regex = compile_bounded_regex(&expr)?;
     Some(ReplaceSpec { regex, replacement })
 }
 
 fn canonicalize_rule_key(body: &str) -> String {
+    if !body.contains('$') {
+        return body.trim().to_string();
+    }
     let (pat, opts) = split_pattern_and_options(body);
     let Some(opts) = opts else {
         return pat.trim().to_string();
@@ -699,6 +723,9 @@ fn canonicalize_rule_key(body: &str) -> String {
 }
 
 fn split_pattern_and_options(body: &str) -> (&str, Option<&str>) {
+    if !body.contains('$') {
+        return (body, None);
+    }
     // Regex patterns `/.../` can contain `$` anchors inside the slashes
     if body.starts_with('/') {
         let mut escaped = false;
@@ -835,7 +862,7 @@ fn parse_removeparam(val: &str) -> Option<RemoveParamSpec> {
             } else {
                 expr.to_string()
             };
-            if let Ok(re) = Regex::new(&full_expr) {
+            if let Some(re) = compile_bounded_regex(&full_expr) {
                 return Some(RemoveParamSpec::Regex(re));
             }
         }
@@ -865,13 +892,15 @@ fn compile_pattern(
 
     if pattern.starts_with('/') && pattern.ends_with('/') && pattern.len() > 2 {
         let inner = &pattern[1..pattern.len() - 1];
-        let expr = if match_case {
-            inner.to_string()
-        } else {
-            format!("(?i){inner}")
-        };
-        let re = Regex::new(&expr).ok()?;
-        return Some((PatternMatcher::Regex(re), None, None));
+        if is_likely_regex_body(inner) {
+            let expr = if match_case {
+                inner.to_string()
+            } else {
+                format!("(?i){inner}")
+            };
+            let re = compile_bounded_regex(&expr)?;
+            return Some((PatternMatcher::Regex(re), None, None));
+        }
     }
 
     if let Some(rest) = pattern.strip_prefix("||") {
