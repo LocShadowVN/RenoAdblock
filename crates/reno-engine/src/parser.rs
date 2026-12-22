@@ -1,5 +1,5 @@
 use crate::domain::normalize_host;
-use crate::types::{ResourceType, ScriptletCall};
+use crate::types::{HtmlFilterSpec, ResourceType, ScriptletCall};
 use regex::{Regex, RegexBuilder};
 use std::sync::OnceLock;
 
@@ -147,6 +147,7 @@ pub enum CosmeticKind {
     CssInjection(String),
     Procedural(String),
     Scriptlet(ScriptletCall),
+    HtmlFilter(HtmlFilterSpec),
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +262,7 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
-    // Markers: 0=hide/procedural, 1=css injection, 2=scriptlet, 3=AdGuard ExtendedCSS (#?#)
+    // Markers: 0=hide/procedural, 1=css injection, 2=scriptlet, 3=AdGuard ExtendedCSS (#?#), 4=AdGuard HTML filtering ($$)
     let markers: &[(&str, bool, u8)] = &[
         ("#@$#", true, 1),
         ("#@%#", true, 2),
@@ -271,6 +272,8 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
         ("#%#", false, 2),
         ("#?#", false, 3),
         ("##", false, 0),
+        ("$@$", true, 4),
+        ("$$", false, 4),
     ];
 
     let mut best: Option<(usize, &str, bool, u8)> = None;
@@ -281,6 +284,7 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
                 || prefix.contains('?')
                 || prefix.contains('|')
                 || prefix.contains(' ')
+                || (kind_tag == 4 && (prefix.contains('$') || prefix.contains('^') || prefix.contains('*')))
             {
                 continue;
             }
@@ -321,6 +325,10 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
             CosmeticKind::Scriptlet(call)
         }
         3 => CosmeticKind::Procedural(body.to_string()),
+        4 => {
+            let spec = parse_html_filter_spec(body)?;
+            CosmeticKind::HtmlFilter(spec)
+        }
         _ => return None,
     };
 
@@ -330,6 +338,83 @@ fn try_parse_cosmetic(line: &str, filter_list: &str) -> Option<CosmeticRule> {
         is_exception,
         domains,
         kind,
+    })
+}
+
+fn parse_html_filter_spec(body: &str) -> Option<HtmlFilterSpec> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tag_end = trimmed.find('[').unwrap_or(trimmed.len());
+    let tag = trimmed[..tag_end].trim().to_ascii_lowercase();
+    if tag.is_empty()
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+
+    let mut attr_filters = Vec::new();
+    let mut tag_content = None;
+    let mut max_length = None;
+    let mut rest = &trimmed[tag_end..];
+
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(']')?;
+        let expr = after_open[..close].trim();
+        rest = &after_open[close + 1..];
+        if expr.is_empty() {
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = expr.split_once('=') {
+            let key = raw_k
+                .trim()
+                .trim_end_matches(['*', '^', '$', '~'])
+                .to_ascii_lowercase();
+            let val = raw_v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_string();
+            match key.as_str() {
+                "tag-content" => {
+                    if !val.is_empty() {
+                        tag_content = Some(val);
+                    }
+                }
+                "max-length" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        max_length = Some(n);
+                    }
+                }
+                "min-length" | "wildcard" => {}
+                _ => {
+                    if !key.is_empty() {
+                        attr_filters.push((key, Some(val)));
+                    }
+                }
+            }
+        } else {
+            let key = expr.to_ascii_lowercase();
+            if !key.is_empty() {
+                attr_filters.push((key, None));
+            }
+        }
+    }
+
+    // Require at least one attribute or tag-content filter so we never blindly strip all `<div>` or `<script>`!
+    if attr_filters.is_empty() && tag_content.is_none() {
+        return None;
+    }
+
+    Some(HtmlFilterSpec {
+        tag,
+        attr_filters,
+        tag_content,
+        max_length,
     })
 }
 
@@ -726,7 +811,9 @@ fn split_pattern_and_options(body: &str) -> (&str, Option<&str>) {
     if !body.contains('$') {
         return (body, None);
     }
-    // Regex patterns `/.../` can contain `$` anchors inside the slashes
+    // Regex patterns `/.../` (with genuine regex metacharacters) can contain `$` anchors inside the slashes.
+    // Plain path rules starting with `/` (e.g. `/ads/banner*$image` or `/blocked-ws$websocket`)
+    // MUST fall through to standard `$` option splitting!
     if body.starts_with('/') {
         let mut escaped = false;
         for (idx, ch) in body.char_indices().skip(1) {
@@ -740,13 +827,18 @@ fn split_pattern_and_options(body: &str) -> (&str, Option<&str>) {
             }
             if ch == '/' {
                 let rest = &body[idx + 1..];
-                if let Some(opts) = rest.strip_prefix('$') {
+                let inner = &body[1..idx];
+                if rest.is_empty() {
+                    return (body, None);
+                }
+                if let Some(opts) = rest.strip_prefix('$')
+                    && is_likely_regex_body(inner)
+                {
                     return (&body[..=idx], Some(opts));
                 }
-                return (body, None);
+                break;
             }
         }
-        return (body, None);
     }
 
     // Handle `$csp=...` and `$replace=...` which may contain spaces or `$` inside regex/replacement!

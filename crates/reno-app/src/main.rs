@@ -132,7 +132,8 @@ fn run_headless() -> anyhow::Result<()> {
         service.start_or_restart(&config);
 
         tracing::info!(
-            "RenoAdblock v1.0.3 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
+            "RenoAdblock v{} headless running — Proxy http://{}:{} (H1+H2+WS+Streaming, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
+            env!("CARGO_PKG_VERSION"),
             config.proxy.bind_addr,
             config.proxy.port,
             config.dns.bind_addr,

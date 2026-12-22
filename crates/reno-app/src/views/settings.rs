@@ -1,5 +1,5 @@
 use crate::i18n::tr;
-use crate::state::{Message, RenoApp};
+use crate::state::{AppUpdateState, Message, RenoApp};
 use crate::theme::{self, PaletteTokens};
 use crate::views::page_header;
 use iced::widget::{button, column, container, row, rule, space, text, toggler};
@@ -171,6 +171,131 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::card_style(mode));
 
+    let mut update_col = column![
+        row![
+            column![
+                text(tr(lang, "App Self-Updater (1-Click Overwrite & Restart)", "Tự cập nhật ứng dụng (1 bấm cài đè & khởi động lại)"))
+                    .size(16)
+                    .color(t.fg),
+                text(format!(
+                    "{} v{} • {}",
+                    tr(lang, "Current version:", "Phiên bản hiện tại:"),
+                    env!("CARGO_PKG_VERSION"),
+                    tr(
+                        lang,
+                        "Verifies SHA-256 from GitHub Releases before replacing binary/package.",
+                        "Tự kiểm tra SHA-256 từ GitHub Releases trước khi cài đè và khởi động lại."
+                    )
+                ))
+                .size(12)
+                .color(t.fg_muted),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            button(
+                text(match app.app_update_state {
+                    AppUpdateState::Checking => tr(lang, "Checking...", "Đang kiểm tra..."),
+                    _ => tr(lang, "Check for Updates", "Kiểm tra cập nhật"),
+                })
+                .size(13)
+            )
+            .padding([8, 14])
+            .style(theme::primary_button_style(mode))
+            .on_press_maybe(
+                (!matches!(
+                    app.app_update_state,
+                    AppUpdateState::Checking | AppUpdateState::Installing(_)
+                ))
+                .then_some(Message::CheckForAppUpdate)
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![
+            text(tr(
+                lang,
+                "Check for new RenoAdblock releases automatically at startup",
+                "Tự động kiểm tra bản phát hành mới khi mở ứng dụng"
+            ))
+            .size(13)
+            .color(t.fg_muted),
+            space::horizontal(),
+            toggler(app.config.ui.auto_check_app_updates)
+                .size(22.0)
+                .style(theme::toggler_style(mode))
+                .on_toggle(Message::ToggleAutoCheckAppUpdates),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    match &app.app_update_state {
+        AppUpdateState::Available(info) => {
+            update_col = update_col.push(
+                container(
+                    column![
+                        row![
+                            text(format!(
+                                "v{} -> v{} ({})",
+                                info.current_version,
+                                info.latest_version,
+                                info.install_kind.label()
+                            ))
+                            .size(13)
+                            .color(t.accent),
+                            space::horizontal(),
+                            button(
+                                text(tr(lang, "Download, Install & Restart", "Tải, cài đè & Khởi động lại"))
+                                    .size(13)
+                            )
+                            .padding([8, 14])
+                            .style(theme::accent_button_style(mode))
+                            .on_press(Message::InstallAppUpdate),
+                        ]
+                        .align_y(Alignment::Center),
+                        text(if info.release_notes.trim().is_empty() {
+                            info.release_url.as_str()
+                        } else {
+                            info.release_notes.as_str()
+                        })
+                        .size(11)
+                        .color(t.fg_muted),
+                    ]
+                    .spacing(8),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(theme::inset_panel_style(mode)),
+            );
+        }
+        AppUpdateState::Installing(ver) => {
+            update_col = update_col.push(
+                text(format!(
+                    "{} v{ver}...",
+                    tr(lang, "Installing update", "Đang tải & cài đè bản")
+                ))
+                .size(12)
+                .color(t.info),
+            );
+        }
+        AppUpdateState::UpToDate => {
+            update_col = update_col.push(
+                text(tr(lang, "You are on the latest version.", "Bạn đang dùng phiên bản mới nhất."))
+                    .size(12)
+                    .color(t.accent),
+            );
+        }
+        AppUpdateState::Error(err) => {
+            update_col = update_col.push(text(err.as_str()).size(12).color(t.danger));
+        }
+        AppUpdateState::Idle | AppUpdateState::Checking => {}
+    }
+
+    let updater_card = container(update_col)
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style(mode));
+
     let about_card = container(
         column![
             text(tr(lang, "Storage & About RenoAdblock", "Lưu trữ & Thông tin ứng dụng"))
@@ -208,7 +333,8 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_press(Message::ResetStats),
                 space::horizontal(),
                 text(format!(
-                    "RenoAdblock v1.0.3 • Pure Rust • iced 0.14 • {}",
+                    "RenoAdblock v{} • Pure Rust • iced 0.14 • {}",
+                    env!("CARGO_PKG_VERSION"),
                     reno_platform::platform_name()
                 ))
                 .size(12)
@@ -223,7 +349,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(theme::card_style(mode));
 
-    column![header, appearance_card, system_card, about_card]
+    column![header, appearance_card, system_card, updater_card, about_card]
         .spacing(16)
         .width(Length::Fill)
         .into()

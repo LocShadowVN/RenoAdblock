@@ -1,8 +1,8 @@
 ; Inno Setup 6 installer script for RenoAdblock (Windows x64)
-; Build in CI or locally via: iscc /DAppVersion=1.0.0 packaging\windows\renoadblock.iss
+; Build in CI or locally via: iscc /DAppVersion=1.1.0 packaging\windows\renoadblock.iss
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]
@@ -28,6 +28,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+CloseApplications=yes
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -50,7 +52,7 @@ Name: "{autodesktop}\RenoAdblock"; Filename: "{app}\renoadblock.exe"; Tasks: des
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RenoAdblock"; ValueData: """{app}\renoadblock.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\renoadblock.exe"; Description: "{cm:LaunchProgram,RenoAdblock}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\renoadblock.exe"; Description: "{cm:LaunchProgram,RenoAdblock}"; Flags: nowait postinstall
 
 [UninstallRun]
 ; Ensure Windows system proxy is restored to disabled on uninstall

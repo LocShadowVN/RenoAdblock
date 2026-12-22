@@ -13,10 +13,12 @@ pub enum FilterAction {
     CosmeticInjected,
     CspInjected,
     BodyReplaced,
+    HtmlFiltered,
     DnsBlocked,
     DnsAllowed,
     Bypassed,
     PinningBypassed,
+    AppBypassed,
 }
 
 impl FilterAction {
@@ -27,7 +29,11 @@ impl FilterAction {
     pub fn is_modified(self) -> bool {
         matches!(
             self,
-            Self::Modified | Self::CosmeticInjected | Self::CspInjected | Self::BodyReplaced
+            Self::Modified
+                | Self::CosmeticInjected
+                | Self::CspInjected
+                | Self::BodyReplaced
+                | Self::HtmlFiltered
         )
     }
 
@@ -40,10 +46,12 @@ impl FilterAction {
             Self::CosmeticInjected => "COSMETIC",
             Self::CspInjected => "CSP",
             Self::BodyReplaced => "REPLACE",
+            Self::HtmlFiltered => "HTML-FLT",
             Self::DnsBlocked => "DNS BLOCK",
             Self::DnsAllowed => "DNS OK",
             Self::Bypassed => "BYPASS",
             Self::PinningBypassed => "PIN-BYPASS",
+            Self::AppBypassed => "APP-BYPASS",
         }
     }
 }
@@ -79,6 +87,10 @@ pub struct RequestLogEntry {
     pub filter_list: Option<String>,
     pub stealth_actions: Vec<String>,
     pub saved_bytes: u64,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub app_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +157,7 @@ impl FilteringLog {
                             | FilterAction::DnsAllowed
                             | FilterAction::Bypassed
                             | FilterAction::PinningBypassed
+                            | FilterAction::AppBypassed
                     )
                 }
             })
@@ -154,6 +167,11 @@ impl FilteringLog {
                 }
                 e.host.to_ascii_lowercase().contains(&needle)
                     || e.url.to_ascii_lowercase().contains(&needle)
+                    || e.app_name
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(&needle)
                     || e.matched_rule
                         .as_deref()
                         .unwrap_or_default()
@@ -189,6 +207,8 @@ mod tests {
             filter_list: Some("EasyPrivacy".into()),
             stealth_actions: Vec::new(),
             saved_bytes: 12_400,
+            app_name: Some("firefox".into()),
+            app_pid: Some(4242),
         }
     }
 

@@ -216,9 +216,12 @@ youtube.com##ytd-ad-slot-renderer
 youtube.com##ytd-in-feed-ad-layout-renderer
 youtube.com##.ytp-ad-overlay-container
 youtube.com##.ytp-ad-text-overlay
-youtube.com#%#//scriptlet('json-prune', 'adPlacements playerAds adSlots')
-youtube.com#%#//scriptlet('json-prune-fetch-response', 'adPlacements playerAds adSlots', '', '/youtubei/v1/player')
+youtube.com#%#//scriptlet('json-prune', 'adPlacements playerAds adSlots auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel')
+youtube.com#%#//scriptlet('json-prune-fetch-response', 'adPlacements playerAds adSlots auxiliaryUi.messageRenderers.bkaEnforcementMessageViewModel', '', '/youtubei/v1/player')
+youtube.com#%#//scriptlet('json-prune-xhr-response', 'adPlacements playerAds adSlots', '', '/youtubei/v1/player')
 youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.adPlacements', 'undefined')
+youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.playerAds', 'undefined')
+youtube.com#%#//scriptlet('set-constant', 'ytInitialPlayerResponse.adSlots', 'undefined')
 
 ! === Essential Compatibility Exceptions ===
 @@||accounts.google.com^$document

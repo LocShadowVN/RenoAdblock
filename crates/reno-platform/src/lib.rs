@@ -1,8 +1,18 @@
 pub mod firefox_ca;
+pub mod firewall;
+pub mod process;
 pub mod tray;
+pub mod updater;
 
 pub use firefox_ca::{install_firefox_root_ca, FirefoxCaStatus};
+pub use firewall::{set_quic_udp_443_block, FirewallReport};
+pub use process::{resolve_local_client_app, ClientAppInfo};
 pub use tray::{TrayCommand, TrayHandle};
+pub use updater::{
+    check_for_app_update, download_and_install_update, extract_expected_sha256, is_newer_version,
+    parse_semver, select_release_asset, verify_sha256, AppUpdateInfo, ReleaseAssetInfo,
+    UpdateInstallKind, UpdateInstallPlan,
+};
 
 use std::path::Path;
 use thiserror::Error;

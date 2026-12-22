@@ -7,7 +7,7 @@ use iced::widget::{
     button, column, container, pick_list, row, rule, space, text, text_input, toggler,
 };
 use iced::{Alignment, Element, Length};
-use reno_core::DnsBlockMode;
+use reno_core::{AppFilterMode, DnsBlockMode};
 
 pub fn view(app: &RenoApp) -> Element<'_, Message> {
     let mode = app.config.ui.theme;
@@ -158,12 +158,63 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .on_toggle(Message::ToggleAutoPinningBypass),
             ]
             .align_y(Alignment::Center),
+            row![
+                column![
+                    text(tr(lang, "HTTP/3 (QUIC) Alt-Svc Downgrade", "Hạ cấp HTTP/3 (QUIC) qua Alt-Svc"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Strips Alt-Svc h3/quic headers so browsers stay on HTTP/2 through RenoAdblock instead of bypassing via UDP/443.",
+                        "Gỡ header Alt-Svc h3/quic để trình duyệt ở lại HTTP/2 qua RenoAdblock thay vì lọt qua UDP/443."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(app.config.proxy.strip_alt_svc_http3)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleStripAltSvcHttp3),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text(tr(lang, "OS Firewall QUIC Block (UDP/443)", "Tường lửa OS chặn QUIC (UDP/443)"))
+                        .size(14)
+                        .color(t.fg),
+                    text(tr(
+                        lang,
+                        "Optional nftables/Windows Firewall rule to drop outbound UDP/443 QUIC bypasses.",
+                        "Tùy chọn luật tường lửa nftables/Windows Firewall chặn hẳn gói UDP/443 vượt proxy."
+                    ))
+                    .size(12)
+                    .color(t.fg_muted),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(app.config.proxy.block_quic_udp_443)
+                    .size(22.0)
+                    .style(theme::toggler_style(mode))
+                    .on_toggle(Message::ToggleQuicFirewallBlock),
+            ]
+            .align_y(Alignment::Center),
             container(
                 column![
-                    text(tr(lang, "CLI / Shell Proxy Snippet", "Lệnh thiết lập Proxy cho Terminal"))
+                    text(tr(lang, "CLI / Shell Proxy Snippet & PAC URL", "Lệnh Proxy Terminal & Địa chỉ PAC"))
                         .size(11)
                         .color(t.fg_muted),
                     text(snippet).size(12).color(t.info),
+                    text(format!(
+                        "PAC: http://{}:{}/proxy.pac  |  Status: http://{}:{}/__reno_status",
+                        app.config.proxy.bind_addr,
+                        app.config.proxy.port,
+                        app.config.proxy.bind_addr,
+                        app.config.proxy.port
+                    ))
+                    .size(11)
+                    .color(t.fg_muted),
                 ]
                 .spacing(4),
             )
@@ -178,14 +229,52 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     .style(theme::card_style(mode));
 
     // 2. Root CA Certificate Trust Card
-    let cert_path_display = app.service.ca().cert_pem_path().display().to_string();
+    let current_ca = app.service.ca();
+    let cert_path_display = current_ca.cert_pem_path().display().to_string();
+    let is_p384 = current_ca.is_p384();
+    let ca_curve_label = current_ca.curve().label();
+    let mut ca_actions = row![
+        button(text(tr(lang, "Install Root CA", "Cài chứng chỉ CA")).size(13))
+            .padding([8, 14])
+            .style(theme::accent_button_style(mode))
+            .on_press(Message::InstallRootCa),
+        button(text(tr(lang, "Open Cert Folder", "Mở thư mục")).size(13))
+            .padding([8, 14])
+            .style(theme::ghost_button_style(mode, false))
+            .on_press(Message::OpenCertFolder),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if !is_p384 {
+        ca_actions = row![
+            button(text(tr(lang, "Upgrade CA to P-384", "Nâng cấp CA lên P-384")).size(13))
+                .padding([8, 14])
+                .style(theme::primary_button_style(mode))
+                .on_press(Message::UpgradeCaToP384),
+            button(text(tr(lang, "Install Root CA", "Cài chứng chỉ CA")).size(13))
+                .padding([8, 14])
+                .style(theme::accent_button_style(mode))
+                .on_press(Message::InstallRootCa),
+            button(text(tr(lang, "Open Cert Folder", "Mở thư mục")).size(13))
+                .padding([8, 14])
+                .style(theme::ghost_button_style(mode, false))
+                .on_press(Message::OpenCertFolder),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    }
+
     let mut ca_col = column![
         row![
             column![
                 row![
-                    text(tr(lang, "Local Root CA Certificate (ECDSA P-256)", "Chứng chỉ Root CA cục bộ (ECDSA P-256)"))
-                        .size(16)
-                        .color(t.fg),
+                    text(format!(
+                        "{} ({ca_curve_label})",
+                        tr(lang, "Local Root CA Certificate", "Chứng chỉ Root CA cục bộ")
+                    ))
+                    .size(16)
+                    .color(t.fg),
                     container(
                         text(if app.ca_trusted {
                             tr(lang, "TRUSTED", "ĐÃ TIN CẬY")
@@ -200,27 +289,34 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                         if app.ca_trusted { t.accent_soft } else { t.warning_soft },
                         if app.ca_trusted { t.accent } else { t.warning }
                     )),
+                    container(
+                        text(if is_p384 {
+                            "P-384 • 2027+ READY"
+                        } else {
+                            "LEGACY P-256"
+                        })
+                        .size(11)
+                        .color(if is_p384 { t.info } else { t.danger })
+                    )
+                    .padding([2, 8])
+                    .style(theme::pill_badge_style(
+                        if is_p384 { t.info_soft } else { t.danger_soft },
+                        if is_p384 { t.info } else { t.danger }
+                    )),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
                 text(tr(
                     lang,
-                    "Generated uniquely on your machine. Auto-installs into OS trust store, Chrome/Brave NSS, and Firefox profiles/policies.",
-                    "Tạo duy nhất trên máy bạn. Tự cài vào kho tin cậy OS, Chrome/Brave NSS và tất cả hồ sơ Firefox."
+                    "Generated uniquely on your machine with ECDSA P-384 (SHA-384) & 45-day short-lived leaf certificates. Auto-installs into OS, Chrome/Brave NSS, and Firefox.",
+                    "Tạo duy nhất trên máy bạn bằng ECDSA P-384 (SHA-384) & chứng chỉ lá 45 ngày chuẩn 2027+. Tự cài vào OS, Chrome/Brave NSS và Firefox."
                 ))
                 .size(12)
                 .color(t.fg_muted),
             ]
             .spacing(3)
             .width(Length::Fill),
-            button(text(tr(lang, "Install Root CA", "Cài chứng chỉ CA")).size(13))
-                .padding([8, 14])
-                .style(theme::accent_button_style(mode))
-                .on_press(Message::InstallRootCa),
-            button(text(tr(lang, "Open Cert Folder", "Mở thư mục")).size(13))
-                .padding([8, 14])
-                .style(theme::ghost_button_style(mode, false))
-                .on_press(Message::OpenCertFolder),
+            ca_actions,
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -429,11 +525,126 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
         .width(Length::FillPortion(48))
         .style(theme::card_style(mode));
 
+    // 4. Per-App Filtering Policy Card (AdGuard-style per-application filtering)
+    let active_apps = match app.config.proxy.app_filter_mode {
+        AppFilterMode::AllExceptBypassed => &app.config.proxy.app_bypass_list,
+        AppFilterMode::OnlyIncluded => &app.config.proxy.app_include_list,
+    };
+    let mut app_col = column![
+        row![
+            column![
+                text(tr(lang, "Per-App Filtering Policy", "Lọc theo từng ứng dụng (Per-App)"))
+                    .size(16)
+                    .color(t.fg),
+                text(tr(
+                    lang,
+                    "Identifies local process names automatically without kernel drivers. Exclude banking/dev/gaming apps or restrict filtering to browsers only.",
+                    "Tự nhận diện tên ứng dụng cục bộ không cần kernel driver. Bỏ qua app ngân hàng/game/IDE hoặc chỉ lọc riêng trình duyệt."
+                ))
+                .size(12)
+                .color(t.fg_muted),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            button(text(tr(lang, "All Except Bypassed", "Lọc hết (trừ danh sách)")).size(12))
+                .padding([6, 12])
+                .style(theme::ghost_button_style(
+                    mode,
+                    app.config.proxy.app_filter_mode == AppFilterMode::AllExceptBypassed
+                ))
+                .on_press(Message::SetAppFilterMode(AppFilterMode::AllExceptBypassed)),
+            button(text(tr(lang, "Only Selected Apps", "Chỉ lọc app đã chọn")).size(12))
+                .padding([6, 12])
+                .style(theme::ghost_button_style(
+                    mode,
+                    app.config.proxy.app_filter_mode == AppFilterMode::OnlyIncluded
+                ))
+                .on_press(Message::SetAppFilterMode(AppFilterMode::OnlyIncluded)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        row![
+            text_input(
+                match app.config.proxy.app_filter_mode {
+                    AppFilterMode::AllExceptBypassed => tr(
+                        lang,
+                        "App name to bypass (e.g. steam, discord, code, git)...",
+                        "Tên app bỏ qua lọc (vd: steam, discord, code, git)..."
+                    ),
+                    AppFilterMode::OnlyIncluded => tr(
+                        lang,
+                        "Browser/app to filter (e.g. firefox, chrome, brave)...",
+                        "Tên trình duyệt/app cần lọc (vd: firefox, chrome, brave)..."
+                    ),
+                },
+                &app.new_app_entry
+            )
+            .on_input(Message::NewAppEntryChanged)
+            .on_submit(Message::AddAppEntry)
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::input_style(mode)),
+            button(text(tr(lang, "Add App", "Thêm app")).size(12))
+                .padding([8, 14])
+                .style(theme::primary_button_style(mode))
+                .on_press(Message::AddAppEntry),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+
+    if active_apps.is_empty() {
+        app_col = app_col.push(
+            text(tr(
+                lang,
+                "No apps in list yet. All local apps connecting to the proxy are filtered.",
+                "Danh sách đang trống. Mọi ứng dụng đi qua proxy đều được lọc."
+            ))
+            .size(12)
+            .color(t.fg_muted),
+        );
+    } else {
+        for app_name in active_apps.iter().take(16) {
+            let clone_name = app_name.clone();
+            app_col = app_col.push(
+                container(
+                    row![
+                        text(app_name.as_str()).size(12).color(t.fg),
+                        space::horizontal(),
+                        button(text(tr(lang, "Remove", "Xóa")).size(11))
+                            .padding([3, 8])
+                            .style(theme::danger_button_style(mode))
+                            .on_press(Message::RemoveAppEntry(clone_name)),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::inset_panel_style(mode)),
+            );
+        }
+    }
+
+    if let Some(ref note) = app.quic_firewall_note {
+        app_col = app_col.push(
+            container(text(note.as_str()).size(11).color(t.fg_muted))
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::inset_panel_style(mode)),
+        );
+    }
+
+    let app_filter_card = container(app_col)
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style(mode));
+
     column![
         header,
         proxy_card,
         ca_card,
         row![dns_card, bypass_card].spacing(14).width(Length::Fill),
+        app_filter_card,
     ]
     .spacing(16)
     .width(Length::Fill)

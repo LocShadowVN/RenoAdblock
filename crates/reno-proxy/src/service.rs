@@ -1,5 +1,6 @@
 use crate::dns::DnsServer;
 use crate::http_proxy::{run_http_proxy, ProxyRuntime};
+use crate::transparent::run_transparent_proxy;
 use parking_lot::Mutex;
 use reno_core::{AppConfig, TelemetryHub};
 use reno_engine::FilterEngine;
@@ -13,6 +14,9 @@ pub struct ServiceStatus {
     pub proxy_running: bool,
     pub proxy_addr: String,
     pub proxy_error: Option<String>,
+    pub transparent_running: bool,
+    pub transparent_addr: String,
+    pub transparent_error: Option<String>,
     pub dns_running: bool,
     pub dns_addr: String,
     pub dns_error: Option<String>,
@@ -52,8 +56,12 @@ impl ProtectionService {
         &self.runtime
     }
 
-    pub fn ca(&self) -> &Arc<CertAuthority> {
-        &self.runtime.ca
+    pub fn ca(&self) -> Arc<CertAuthority> {
+        self.runtime.current_ca()
+    }
+
+    pub fn swap_ca(&self, new_ca: Arc<CertAuthority>) {
+        self.runtime.swap_ca(new_ca);
     }
 
     pub fn telemetry(&self) -> &Arc<TelemetryHub> {
@@ -101,6 +109,11 @@ impl ProtectionService {
         *self.shutdown_tx.lock() = Some(tx);
 
         let proxy_addr_str = format!("{}:{}", cfg.proxy.bind_addr, cfg.proxy.port);
+        let transparent_addr_str = if cfg.proxy.transparent_port > 0 {
+            format!("{}:{}", cfg.proxy.bind_addr, cfg.proxy.transparent_port)
+        } else {
+            String::new()
+        };
         let dns_addr_str = format!("{}:{}", cfg.dns.bind_addr, cfg.dns.port);
 
         {
@@ -108,6 +121,9 @@ impl ProtectionService {
             st.proxy_addr = proxy_addr_str.clone();
             st.proxy_error = None;
             st.proxy_running = false;
+            st.transparent_addr = transparent_addr_str.clone();
+            st.transparent_error = None;
+            st.transparent_running = false;
             st.dns_addr = dns_addr_str.clone();
             st.dns_error = None;
             st.dns_running = false;
@@ -132,6 +148,31 @@ impl ProtectionService {
             }
             Err(e) => {
                 self.status.lock().proxy_error = Some(format!("Invalid proxy address: {e}"));
+            }
+        }
+
+        // Spawn optional Linux transparent TCP interception listener (nftables REDIRECT)
+        if cfg.proxy.transparent_port > 0 {
+            match transparent_addr_str.parse::<SocketAddr>() {
+                Ok(addr) => {
+                    let rt = Arc::clone(&self.runtime);
+                    let st_arc = Arc::clone(&self.status);
+                    let rx_tr = rx.clone();
+                    st_arc.lock().transparent_running = true;
+                    tokio::spawn(async move {
+                        if let Err(err) = run_transparent_proxy(addr, rt, rx_tr).await {
+                            let mut st = st_arc.lock();
+                            st.transparent_running = false;
+                            st.transparent_error = Some(err.to_string());
+                        } else {
+                            st_arc.lock().transparent_running = false;
+                        }
+                    });
+                }
+                Err(e) => {
+                    self.status.lock().transparent_error =
+                        Some(format!("Invalid transparent proxy address: {e}"));
+                }
             }
         }
 
@@ -166,6 +207,7 @@ impl ProtectionService {
         }
         let mut st = self.status.lock();
         st.proxy_running = false;
+        st.transparent_running = false;
         st.dns_running = false;
     }
 }

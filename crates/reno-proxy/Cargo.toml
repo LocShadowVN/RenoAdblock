@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 brotli.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -16,13 +17,16 @@ hyper.workspace = true
 hyper-util.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 reno-core.workspace = true
 reno-engine.workspace = true
+reno-platform.workspace = true
 reno-tls.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 ruzstd.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -31,4 +35,7 @@ url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 regex.workspace = true
+ring.workspace = true
+sha2.workspace = true

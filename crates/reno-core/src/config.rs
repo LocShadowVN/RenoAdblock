@@ -66,6 +66,29 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppFilterMode {
+    #[default]
+    AllExceptBypassed,
+    OnlyIncluded,
+}
+
+fn default_app_include_list() -> Vec<String> {
+    vec![
+        "firefox".to_string(),
+        "firefox-esr".to_string(),
+        "chrome".to_string(),
+        "chromium".to_string(),
+        "brave".to_string(),
+        "msedge".to_string(),
+        "vivaldi".to_string(),
+        "opera".to_string(),
+        "safari".to_string(),
+        "zen".to_string(),
+        "librewolf".to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub bind_addr: String,
@@ -76,6 +99,18 @@ pub struct ProxyConfig {
     pub http2_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_pinning_bypass: bool,
+    #[serde(default = "default_true")]
+    pub strip_alt_svc_http3: bool,
+    #[serde(default)]
+    pub block_quic_udp_443: bool,
+    #[serde(default)]
+    pub transparent_port: u16,
+    #[serde(default)]
+    pub app_filter_mode: AppFilterMode,
+    #[serde(default)]
+    pub app_bypass_list: Vec<String>,
+    #[serde(default = "default_app_include_list")]
+    pub app_include_list: Vec<String>,
     pub https_bypass_domains: Vec<String>,
 }
 
@@ -89,9 +124,55 @@ impl Default for ProxyConfig {
             auto_system_proxy: false,
             http2_enabled: true,
             auto_pinning_bypass: true,
+            strip_alt_svc_http3: true,
+            block_quic_udp_443: false,
+            transparent_port: 0,
+            app_filter_mode: AppFilterMode::AllExceptBypassed,
+            app_bypass_list: Vec::new(),
+            app_include_list: default_app_include_list(),
             https_bypass_domains: default_https_bypass_domains(),
         }
     }
+}
+
+impl ProxyConfig {
+    /// Returns `true` if traffic from `app_name` should bypass HTTPS MITM & filtering.
+    pub fn should_bypass_app(&self, app_name: Option<&str>) -> bool {
+        let Some(raw) = app_name else {
+            return false;
+        };
+        let norm = normalize_app_name(raw);
+        if norm.is_empty() {
+            return false;
+        }
+        match self.app_filter_mode {
+            AppFilterMode::AllExceptBypassed => self
+                .app_bypass_list
+                .iter()
+                .any(|entry| app_name_matches(&norm, entry)),
+            AppFilterMode::OnlyIncluded => !self
+                .app_include_list
+                .iter()
+                .any(|entry| app_name_matches(&norm, entry)),
+        }
+    }
+}
+
+pub fn normalize_app_name(name: &str) -> String {
+    let trimmed = name.trim().to_ascii_lowercase();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&trimmed);
+    base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+fn app_name_matches(norm_app: &str, rule: &str) -> bool {
+    let r = normalize_app_name(rule);
+    if r.is_empty() {
+        return false;
+    }
+    norm_app == r || norm_app.starts_with(&format!("{r}-")) || norm_app.starts_with(&format!("{r}."))
 }
 
 pub fn default_https_bypass_domains() -> Vec<String> {
@@ -241,6 +322,8 @@ pub struct UiConfig {
     #[serde(default = "default_true")]
     pub auto_update_filters: bool,
     pub auto_update_hours: u32,
+    #[serde(default = "default_true")]
+    pub auto_check_app_updates: bool,
 }
 
 impl Default for UiConfig {
@@ -252,6 +335,7 @@ impl Default for UiConfig {
             minimize_to_tray: true,
             auto_update_filters: true,
             auto_update_hours: 24,
+            auto_check_app_updates: true,
         }
     }
 }

@@ -1,4 +1,4 @@
 mod der;
 pub mod ca;
 
-pub use ca::{CertAuthority, TlsError};
+pub use ca::{CaCurve, CertAuthority, TlsError};

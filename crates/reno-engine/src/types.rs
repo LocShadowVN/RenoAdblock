@@ -232,12 +232,28 @@ pub struct ScriptletCall {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HtmlFilterSpec {
+    pub tag: String,
+    pub attr_filters: Vec<(String, Option<String>)>,
+    pub tag_content: Option<String>,
+    pub max_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlFilterAction {
+    pub spec: HtmlFilterSpec,
+    pub raw: String,
+    pub filter_list: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CosmeticResult {
     pub hide_selectors: Vec<String>,
     pub css_injections: Vec<String>,
     pub procedural_selectors: Vec<String>,
     pub scriptlets: Vec<ScriptletCall>,
+    pub html_rules: Vec<HtmlFilterAction>,
     pub elemhide_disabled: bool,
     pub generichide_disabled: bool,
 }
@@ -248,6 +264,7 @@ impl CosmeticResult {
             && self.css_injections.is_empty()
             && self.procedural_selectors.is_empty()
             && self.scriptlets.is_empty()
+            && self.html_rules.is_empty()
     }
 }
 

@@ -128,14 +128,17 @@ impl TelemetryHub {
                     s.csp_injected += 1;
                     s.privacy_stripped += 1;
                 }
-                FilterAction::BodyReplaced => {
+                FilterAction::BodyReplaced | FilterAction::HtmlFiltered => {
                     s.body_replaced += 1;
                     s.cosmetic_injected += 1;
                 }
                 FilterAction::PinningBypassed => {
                     s.pinning_bypassed += 1;
                 }
-                FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed => {}
+                FilterAction::Allowed
+                | FilterAction::DnsAllowed
+                | FilterAction::Bypassed
+                | FilterAction::AppBypassed => {}
             }
 
             if !entry.stealth_actions.is_empty() && entry.action != FilterAction::Modified {
@@ -172,11 +175,13 @@ impl TelemetryHub {
             FilterAction::Modified
             | FilterAction::CosmeticInjected
             | FilterAction::CspInjected
-            | FilterAction::BodyReplaced => bucket.modified += 1,
+            | FilterAction::BodyReplaced
+            | FilterAction::HtmlFiltered => bucket.modified += 1,
             FilterAction::Allowed
             | FilterAction::DnsAllowed
             | FilterAction::Bypassed
-            | FilterAction::PinningBypassed => bucket.allowed += 1,
+            | FilterAction::PinningBypassed
+            | FilterAction::AppBypassed => bucket.allowed += 1,
         }
     }
 
@@ -271,6 +276,8 @@ mod tests {
                     filter_list: Some("EasyList".into()),
                     stealth_actions: vec![],
                     saved_bytes: 25_000,
+                    app_name: None,
+                    app_pid: None,
                 },
                 false,
             );
@@ -290,6 +297,8 @@ mod tests {
                 filter_list: Some("EasyPrivacy".into()),
                 stealth_actions: vec![],
                 saved_bytes: 4_096,
+                app_name: None,
+                app_pid: None,
             },
             true,
         );

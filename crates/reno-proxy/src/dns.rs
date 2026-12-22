@@ -128,6 +128,8 @@ impl DnsServer {
                         filter_list: Some(matched.filter_list),
                         stealth_actions: Vec::new(),
                         saved_bytes: 4_096,
+                        app_name: None,
+                        app_pid: None,
                     },
                     false,
                 );
@@ -178,6 +180,8 @@ impl DnsServer {
                             filter_list: Some(matched.filter_list),
                             stealth_actions: vec!["CNAME-Uncloak".to_string()],
                             saved_bytes: 8_192,
+                            app_name: None,
+                            app_pid: None,
                         },
                         true,
                     );
@@ -212,6 +216,8 @@ impl DnsServer {
                 filter_list: None,
                 stealth_actions: Vec::new(),
                 saved_bytes: 0,
+                app_name: None,
+                app_pid: None,
             },
             false,
         );

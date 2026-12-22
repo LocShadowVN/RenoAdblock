@@ -150,6 +150,55 @@ const PREVENT_BAB_JS: &[u8] = br#"(function(){
 
 const POPADS_DUMMY_JS: &[u8] = b"window.PopAds = {}; window.popns = 'popns';\n";
 
+const GOOGLETAG_GPT_JS: &[u8] = br#"(function(){
+  var noop = function(){ return slot; };
+  var slot = { addService: noop, setTargeting: noop, clearTargeting: noop, setCollapseEmptyDiv: noop, defineSizeMapping: noop, setClickUrl: noop, getSlotElementId: function(){ return ''; }, getAdUnitPath: function(){ return ''; } };
+  var pubads = { enableSingleRequest: function(){}, enableAsyncRendering: function(){}, collapseEmptyDivs: function(){}, setTargeting: function(){ return pubads; }, clearTargeting: function(){ return pubads; }, addEventListener: function(){ return pubads; }, removeEventListener: function(){}, refresh: function(){}, setCentering: function(){}, setForceSafeFrame: function(){}, disableInitialLoad: function(){}, getSlots: function(){ return []; } };
+  var gt = window.googletag = window.googletag || {};
+  gt.apiReady = true;
+  gt.pubadsReady = true;
+  gt.cmd = gt.cmd || [];
+  gt.cmd.push = function(fn){ if (typeof fn === 'function') { try { fn(); } catch(e){} } return 1; };
+  gt.defineSlot = function(){ return slot; };
+  gt.defineOutOfPageSlot = function(){ return slot; };
+  gt.destroySlots = function(){ return true; };
+  gt.pubads = function(){ return pubads; };
+  gt.companionAds = function(){ return { setRefreshUnfilledSlots: function(){} }; };
+  gt.content = function(){ return { setContent: function(){} }; };
+  gt.enableServices = function(){};
+  gt.display = function(){};
+  gt.sizeMapping = function(){ return { addSize: function(){ return this; }, build: function(){ return []; } }; };
+})();"#;
+
+const FB_EVENTS_JS: &[u8] = br#"(function(){
+  var fbq = function(){};
+  fbq.loaded = true;
+  fbq.version = '2.0';
+  fbq.queue = [];
+  fbq.push = function(){};
+  window.fbq = window._fbq = fbq;
+})();"#;
+
+const PREBID_JS: &[u8] = br#"(function(){
+  var pbjs = window.pbjs = window.pbjs || {};
+  pbjs.que = pbjs.que || [];
+  pbjs.que.push = function(fn){ if (typeof fn === 'function') { try { fn(); } catch(e){} } return 1; };
+  pbjs.requestBids = function(o){ if (o && typeof o.bidsBackHandler === 'function') { setTimeout(function(){ o.bidsBackHandler({}); }, 1); } };
+  pbjs.addAdUnits = function(){};
+  pbjs.setTargetingForGPTAsync = function(){};
+  pbjs.getHighestCpmBids = function(){ return []; };
+  pbjs.setConfig = function(){};
+})();"#;
+
+const HOTJAR_JS: &[u8] = b"window.hj = window.hj || function(){}; window.hj.q = []; window._hjSettings = window._hjSettings || {};\n";
+const CLARITY_JS: &[u8] = b"window.clarity = window.clarity || function(){};\n";
+const CRITEO_JS: &[u8] = b"window.Criteo = { DisplayAd: function(){}, SetLineItemRanges: function(){}, RequestBids: function(a,cb){ if(typeof cb==='function') setTimeout(cb,1); }, SetTargeting: function(){} };\n";
+const TABOOLA_JS: &[u8] = b"window._taboola = window._taboola || []; window._taboola.push = function(){ return 1; }; window.TRC = window.TRC || {};\n";
+const OUTBRAIN_JS: &[u8] = b"window.OBR = window.OBR || { extern: { researchWidget: function(){}, reloadWidget: function(){} } };\n";
+const SENTRY_JS: &[u8] = b"window.Sentry = window.Sentry || { init: function(){}, captureException: function(){}, captureMessage: function(){}, configureScope: function(){}, withScope: function(){}, addBreadcrumb: function(){} };\n";
+const NOOP_VAST_XML: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><VAST version=\"2.0\"/>";
+const NOOP_VMAP_XML: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><vmap:VMAP xmlns:vmap=\"http://www.iab.net/videosuite/vmap\" version=\"1.0\"/>";
+
 /// Looks up an AdGuard / uBlock Origin `$redirect` resource by name (normalizing aliases & version suffixes).
 pub fn lookup_surrogate(raw_name: &str) -> SurrogateResource {
     // Strip optional `:priority` suffix (e.g. `noopjs:10`)
@@ -254,6 +303,65 @@ pub fn lookup_surrogate(raw_name: &str) -> SurrogateResource {
             canonical_name: "popads-dummy",
             content_type: "application/javascript; charset=utf-8",
             body: POPADS_DUMMY_JS,
+        },
+        "googletagservices-gpt" | "googletagservices_gpt.js" | "gpt.js" | "gpt" => {
+            SurrogateResource {
+                canonical_name: "googletagservices-gpt",
+                content_type: "application/javascript; charset=utf-8",
+                body: GOOGLETAG_GPT_JS,
+            }
+        }
+        "fb-fbevents" | "facebook-fbevents" | "fbevents.js" => SurrogateResource {
+            canonical_name: "fb-fbevents",
+            content_type: "application/javascript; charset=utf-8",
+            body: FB_EVENTS_JS,
+        },
+        "prebid" | "prebid.js" | "pbjs" => SurrogateResource {
+            canonical_name: "prebid",
+            content_type: "application/javascript; charset=utf-8",
+            body: PREBID_JS,
+        },
+        "hotjar" | "hotjar.js" => SurrogateResource {
+            canonical_name: "hotjar",
+            content_type: "application/javascript; charset=utf-8",
+            body: HOTJAR_JS,
+        },
+        "clarity" | "clarity.js" => SurrogateResource {
+            canonical_name: "clarity",
+            content_type: "application/javascript; charset=utf-8",
+            body: CLARITY_JS,
+        },
+        "criteo" | "criteo.js" => SurrogateResource {
+            canonical_name: "criteo",
+            content_type: "application/javascript; charset=utf-8",
+            body: CRITEO_JS,
+        },
+        "taboola" | "taboola.js" => SurrogateResource {
+            canonical_name: "taboola",
+            content_type: "application/javascript; charset=utf-8",
+            body: TABOOLA_JS,
+        },
+        "outbrain" | "outbrain.js" => SurrogateResource {
+            canonical_name: "outbrain",
+            content_type: "application/javascript; charset=utf-8",
+            body: OUTBRAIN_JS,
+        },
+        "sentry" | "sentry.js" => SurrogateResource {
+            canonical_name: "sentry",
+            content_type: "application/javascript; charset=utf-8",
+            body: SENTRY_JS,
+        },
+        "noopvast-2.0" | "noopvast-3.0" | "noopvast-4.0" | "noop-vast2.xml" | "noop-vast3.xml" => {
+            SurrogateResource {
+                canonical_name: "noopvast-2.0",
+                content_type: "application/xml; charset=utf-8",
+                body: NOOP_VAST_XML,
+            }
+        }
+        "noopvmap-1.0" | "noop-vmap1.xml" => SurrogateResource {
+            canonical_name: "noopvmap-1.0",
+            content_type: "application/xml; charset=utf-8",
+            body: NOOP_VMAP_XML,
         },
         _ => SurrogateResource {
             canonical_name: "noopjs",

@@ -1,4 +1,4 @@
-name: Cross-Platform Build, Test & Installers
+name: Cross-Platform Build, E2E Benchmarks & Installers
 
 on:
   push:
@@ -7,16 +7,20 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
-  APP_VERSION: "1.0.3"
+  APP_VERSION: "1.1.0"
 
 jobs:
   build-installers:
-    name: Build & Package (${{ matrix.os }})
+    name: Build, Offline E2E & Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -54,11 +58,11 @@ jobs:
             libxi-dev libxrandr-dev libfontconfig1-dev pkg-config \
             dpkg-dev fakeroot
 
-      - name: Run full workspace unit & integration tests
-        run: cargo test --workspace
+      - name: Run full workspace unit & comprehensive offline E2E tests
+        run: cargo test --workspace -- --nocapture
 
-      - name: Run clippy lints
-        run: cargo clippy --workspace --all-targets
+      - name: Run strict clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build release binary
         run: cargo build --release -p reno-app
@@ -66,7 +70,7 @@ jobs:
       - name: Package Linux .deb & .tar.gz
         if: runner.os == 'Linux'
         run: |
-          chmod +x packaging/linux/build-deb.sh
+          chmod +x packaging/linux/build-deb.sh packaging/linux/transparent-redirect.sh
           ./packaging/linux/build-deb.sh "${{ steps.ver.outputs.version }}" target/release/renoadblock
           tar -czf "dist/RenoAdblock-${{ steps.ver.outputs.version }}-Linux-x64.tar.gz" -C target/release renoadblock
 
@@ -94,9 +98,27 @@ jobs:
           name: renoadblock-installers-${{ matrix.os }}
           path: dist/*
 
+  e2e-live-benchmark:
+    name: Live Real-Internet E2E Connectivity & Ad-Blocking Scorecard
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Live Internet E2E Benchmark (Real EasyList/EasyPrivacy/AdGuard + 10 Websites + 10 Ad Probes + DoH DNS)
+        env:
+          RENO_LIVE_E2E: "1"
+        run: cargo test -p reno-proxy --test e2e_live_internet -- --nocapture
+
   publish-release:
-    name: Publish GitHub Release
-    needs: build-installers
+    name: Publish GitHub Release + SHA256SUMS
+    needs: [build-installers, e2e-live-benchmark]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -106,7 +128,13 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Publish GitHub Release with .deb, Setup.exe, and .dmg
+      - name: Generate SHA256SUMS.txt for 1-Click Self-Updater verification
+        working-directory: release-artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release with .deb, Setup.exe, .dmg, and SHA256SUMS.txt
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

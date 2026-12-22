@@ -8,7 +8,7 @@ pub mod stealth;
 
 use crate::i18n::tr;
 use crate::icons;
-use crate::state::{Message, Page, RenoApp};
+use crate::state::{AppUpdateState, Message, Page, RenoApp};
 use crate::theme::{self, PaletteTokens};
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
@@ -22,6 +22,60 @@ pub fn root_view(app: &RenoApp) -> Element<'_, Message> {
     let sidebar = build_sidebar(app, mode, lang, t);
 
     let mut content_col = column![].spacing(16).width(Length::Fill);
+
+    if let AppUpdateState::Available(ref info) = app.app_update_state {
+        let update_bar = container(
+            row![
+                text(format!(
+                    "{} v{} -> v{} ({})",
+                    tr(lang, "Update available:", "Có bản cập nhật mới:"),
+                    info.current_version,
+                    info.latest_version,
+                    info.install_kind.label()
+                ))
+                .size(13)
+                .color(t.accent),
+                space::horizontal(),
+                button(
+                    text(tr(lang, "Update & Restart", "Cập nhật & Khởi động lại")).size(12)
+                )
+                .padding([6, 12])
+                .style(theme::accent_button_style(mode))
+                .on_press(Message::InstallAppUpdate),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(12),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(move |_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(t.accent_soft)),
+            border: iced::Border {
+                color: t.accent,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        });
+        content_col = content_col.push(update_bar);
+    } else if let AppUpdateState::Installing(ref ver) = app.app_update_state {
+        let busy_bar = container(
+            text(format!(
+                "{} v{ver}...",
+                tr(
+                    lang,
+                    "Downloading, verifying SHA-256, and installing",
+                    "Đang tải, kiểm tra SHA-256 và tự cài đè phiên bản"
+                )
+            ))
+            .size(13)
+            .color(t.info),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::inset_panel_style(mode));
+        content_col = content_col.push(busy_bar);
+    }
 
     if let Some((is_err, ref banner_msg)) = app.status_banner {
         let (bg, fg) = if is_err {
@@ -222,7 +276,8 @@ fn build_sidebar(
             .style(theme::danger_button_style(mode))
             .on_press(Message::QuitApp),
         text(format!(
-            "v1.0.3 • {}",
+            "v{} • {}",
+            env!("CARGO_PKG_VERSION"),
             reno_platform::platform_name()
         ))
         .size(11)

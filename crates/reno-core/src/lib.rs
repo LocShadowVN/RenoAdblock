@@ -4,8 +4,8 @@ pub mod stats;
 pub mod storage;
 
 pub use config::{
-    AppConfig, DnsBlockMode, DnsConfig, DnsUpstream, FilterCategory, FilterSubscription, Language,
-    ProxyConfig, StealthConfig, ThemeMode, UiConfig,
+    normalize_app_name, AppConfig, AppFilterMode, DnsBlockMode, DnsConfig, DnsUpstream,
+    FilterCategory, FilterSubscription, Language, ProxyConfig, StealthConfig, ThemeMode, UiConfig,
 };
 pub use log::{FilterAction, FilteringLog, LogFilter, Protocol, RequestLogEntry};
 pub use stats::{StatsSnapshot, TelemetryHub, TrafficBucket};

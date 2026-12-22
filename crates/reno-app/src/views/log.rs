@@ -81,7 +81,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
             text(tr(lang, "PROTO", "GIAO THỨC")).size(11).color(t.fg_muted).width(Length::Fixed(64.0)),
             text(tr(lang, "HOST / REQUEST", "TÊN MIỀN / YÊU CẦU")).size(11).color(t.fg_muted).width(Length::FillPortion(5)),
             text(tr(lang, "RULE / DETAILS", "LUẬT / CHI TIẾT")).size(11).color(t.fg_muted).width(Length::FillPortion(3)),
-            text(tr(lang, "ACTION", "THAO TÁC")).size(11).color(t.fg_muted).width(Length::Fixed(128.0)),
+            text(tr(lang, "ACTION", "THAO TÁC")).size(11).color(t.fg_muted).width(Length::Fixed(160.0)),
         ]
         .spacing(10),
         rule::horizontal(1).style(theme::divider_style(mode)),
@@ -108,8 +108,12 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                 FilterAction::Blocked | FilterAction::DnsBlocked => (t.danger_soft, t.danger),
                 FilterAction::Redirected => (t.warning_soft, t.warning),
                 FilterAction::Modified | FilterAction::CspInjected => (t.warning_soft, t.warning),
-                FilterAction::CosmeticInjected | FilterAction::BodyReplaced => (t.info_soft, t.info),
-                FilterAction::PinningBypassed => (t.warning_soft, t.warning),
+                FilterAction::CosmeticInjected
+                | FilterAction::BodyReplaced
+                | FilterAction::HtmlFiltered => (t.info_soft, t.info),
+                FilterAction::PinningBypassed | FilterAction::AppBypassed => {
+                    (t.warning_soft, t.warning)
+                }
                 FilterAction::Allowed | FilterAction::DnsAllowed | FilterAction::Bypassed => {
                     (t.accent_soft, t.accent)
                 }
@@ -130,6 +134,35 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
 
             let host_block = entry.host.clone();
             let host_allow = entry.host.clone();
+            let host_title = match &entry.app_name {
+                Some(app_n) if !app_n.is_empty() => {
+                    format!("[{app_n}] {}", truncate_str(&entry.host, 38))
+                }
+                _ => truncate_str(&entry.host, 48),
+            };
+
+            let mut action_row = row![
+                button(text(tr(lang, "Block", "Chặn")).size(11))
+                    .padding([4, 7])
+                    .style(theme::danger_button_style(mode))
+                    .on_press(Message::QuickBlockDomain(host_block)),
+                button(text(tr(lang, "Allow", "Cho")).size(11))
+                    .padding([4, 7])
+                    .style(theme::ghost_button_style(mode, false))
+                    .on_press(Message::QuickAllowDomain(host_allow)),
+            ]
+            .spacing(4);
+
+            if let Some(app_n) = &entry.app_name
+                && !app_n.is_empty()
+            {
+                action_row = action_row.push(
+                    button(text(tr(lang, "App", "App")).size(10))
+                        .padding([4, 6])
+                        .style(theme::ghost_button_style(mode, false))
+                        .on_press(Message::QuickBypassApp(app_n.clone())),
+                );
+            }
 
             let r = row![
                 text(entry.timestamp.format("%H:%M:%S").to_string())
@@ -145,7 +178,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .color(t.fg_muted)
                     .width(Length::Fixed(64.0)),
                 column![
-                    text(truncate_str(&entry.host, 48)).size(12).color(t.fg),
+                    text(host_title).size(12).color(t.fg),
                     text(truncate_str(&entry.url, 64)).size(11).color(t.fg_muted),
                 ]
                 .spacing(1)
@@ -154,18 +187,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     .size(11)
                     .color(t.fg_muted)
                     .width(Length::FillPortion(3)),
-                row![
-                    button(text(tr(lang, "Block", "Chặn")).size(11))
-                        .padding([4, 8])
-                        .style(theme::danger_button_style(mode))
-                        .on_press(Message::QuickBlockDomain(host_block)),
-                    button(text(tr(lang, "Allow", "Cho")).size(11))
-                        .padding([4, 8])
-                        .style(theme::ghost_button_style(mode, false))
-                        .on_press(Message::QuickAllowDomain(host_allow)),
-                ]
-                .spacing(6)
-                .width(Length::Fixed(128.0)),
+                action_row.width(Length::Fixed(160.0)),
             ]
             .spacing(10)
             .align_y(Alignment::Center);

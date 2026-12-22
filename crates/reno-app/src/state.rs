@@ -4,14 +4,18 @@ use chrono::Utc;
 use iced::widget::text_editor;
 use iced::Task;
 use reno_core::{
-    AppConfig, AppPaths, DnsBlockMode, DnsUpstream, FilterCategory, FilterSubscription, Language,
-    LogFilter, RequestLogEntry, StatsSnapshot, TelemetryHub, ThemeMode,
+    normalize_app_name, AppConfig, AppFilterMode, AppPaths, DnsBlockMode, DnsUpstream,
+    FilterCategory, FilterSubscription, Language, LogFilter, RequestLogEntry, StatsSnapshot,
+    TelemetryHub, ThemeMode,
 };
 use reno_engine::{
     FilterEngine, FilterEngineBuilder, FilterUpdateResult, FilterUpdater, ResourceType, TestReport,
     BUILTIN_STARTER_RULES,
 };
-use reno_platform::{CaInstallReport, SystemProxyReport, TrayCommand, TrayHandle};
+use reno_platform::{
+    AppUpdateInfo, CaInstallReport, FirewallReport, SystemProxyReport, TrayCommand, TrayHandle,
+    UpdateInstallPlan,
+};
 use reno_proxy::{ProtectionService, ServiceStatus};
 use reno_tls::CertAuthority;
 use std::sync::mpsc::Receiver;
@@ -125,6 +129,16 @@ impl std::fmt::Display for TesterResourceChoice {
 }
 
 #[derive(Debug, Clone)]
+pub enum AppUpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(AppUpdateInfo),
+    Installing(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     Navigate(Page),
     Tick,
@@ -173,6 +187,7 @@ pub enum Message {
     ClearLog,
     QuickBlockDomain(String),
     QuickAllowDomain(String),
+    QuickBypassApp(String),
 
     // User Rules & Allowlist & Tester
     UserRulesEdited(text_editor::Action),
@@ -190,8 +205,15 @@ pub enum Message {
     DnsPortChanged(String),
     ToggleHttpsFiltering(bool),
     ToggleHttp2(bool),
+    ToggleStripAltSvcHttp3(bool),
+    ToggleQuicFirewallBlock(bool),
+    QuicFirewallToggled(Result<FirewallReport, String>),
     ToggleAutoPinningBypass(bool),
     ClearAutoBypassed,
+    SetAppFilterMode(AppFilterMode),
+    NewAppEntryChanged(String),
+    AddAppEntry,
+    RemoveAppEntry(String),
     ToggleDnsEnabled(bool),
     SelectDnsUpstream(DnsUpstreamChoice),
     ToggleDnsCname(bool),
@@ -199,6 +221,7 @@ pub enum Message {
     ApplyNetworkSettings,
     FlushDnsCache,
     InstallRootCa,
+    UpgradeCaToP384,
     RootCaInstalled(Result<(CaInstallReport, bool), String>),
     OpenCertFolder,
     NewBypassDomainChanged(String),
@@ -211,6 +234,11 @@ pub enum Message {
     ToggleMinimizeToTray(bool),
     ToggleAutoUpdateFilters(bool),
     SetAutoUpdateHours(u32),
+    ToggleAutoCheckAppUpdates(bool),
+    CheckForAppUpdate,
+    AppUpdateChecked(Result<Option<AppUpdateInfo>, String>, bool),
+    InstallAppUpdate,
+    AppUpdateInstalled(Result<UpdateInstallPlan, String>),
     ExportConfigBackup,
     OpenDataFolder,
     WindowCloseRequested(iced::window::Id),
@@ -259,7 +287,12 @@ pub struct RenoApp {
     pub proxy_port_input: String,
     pub dns_port_input: String,
     pub new_bypass_domain: String,
+    pub new_app_entry: String,
+    pub quic_firewall_note: Option<String>,
     pub auto_bypassed_domains: Vec<String>,
+
+    // App Self-Updater state
+    pub app_update_state: AppUpdateState,
 
     // System tray, single-instance lock & scheduled auto-update
     pub tray: Option<TrayHandle>,
@@ -366,7 +399,10 @@ impl RenoApp {
             proxy_port_input,
             dns_port_input,
             new_bypass_domain: String::new(),
+            new_app_entry: String::new(),
+            quic_firewall_note: None,
             auto_bypassed_domains: Vec::new(),
+            app_update_state: AppUpdateState::Idle,
             tray,
             tray_rx,
             _instance_guard: instance_guard,
@@ -377,10 +413,21 @@ impl RenoApp {
 
         let rebuild_task = app.spawn_engine_rebuild();
         let update_task = app.maybe_schedule_auto_update();
+        let app_update_task = if app.config.ui.auto_check_app_updates {
+            Task::perform(
+                reno_platform::check_for_app_update(env!("CARGO_PKG_VERSION")),
+                |res| Message::AppUpdateChecked(res, false),
+            )
+        } else {
+            Task::none()
+        };
         let wakeup_task = wakeup_rx
             .map(|rx| Task::perform(single_instance::wait_next_wakeup(rx), Message::WakeupWindow))
             .unwrap_or_else(Task::none);
-        (app, Task::batch([rebuild_task, update_task, wakeup_task]))
+        (
+            app,
+            Task::batch([rebuild_task, update_task, app_update_task, wakeup_task]),
+        )
     }
 
     pub fn theme(&self) -> iced::Theme {
@@ -736,6 +783,20 @@ impl RenoApp {
                     return self.spawn_engine_rebuild();
                 }
             }
+            Message::QuickBypassApp(app) => {
+                let norm = normalize_app_name(&app);
+                if !norm.is_empty() {
+                    self.config.proxy.app_filter_mode = AppFilterMode::AllExceptBypassed;
+                    if !self.config.proxy.app_bypass_list.contains(&norm) {
+                        self.config.proxy.app_bypass_list.push(norm.clone());
+                        self.sync_config();
+                        self.status_banner = Some((
+                            false,
+                            format!("Bypassed app '{norm}' from HTTPS MITM & ad filtering."),
+                        ));
+                    }
+                }
+            }
 
             // Rules & Allowlist & Tester
             Message::UserRulesEdited(action) => {
@@ -799,6 +860,42 @@ impl RenoApp {
                 self.config.proxy.http2_enabled = v;
                 self.sync_config();
             }
+            Message::ToggleStripAltSvcHttp3(v) => {
+                self.config.proxy.strip_alt_svc_http3 = v;
+                self.sync_config();
+            }
+            Message::ToggleQuicFirewallBlock(enable) => {
+                self.status_banner = Some((
+                    false,
+                    if enable {
+                        "Configuring OS firewall to block QUIC UDP/443..."
+                    } else {
+                        "Removing OS firewall QUIC UDP/443 block..."
+                    }
+                    .into(),
+                ));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            reno_platform::set_quic_udp_443_block(enable).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::QuicFirewallToggled,
+                );
+            }
+            Message::QuicFirewallToggled(res) => match res {
+                Ok(rep) => {
+                    self.config.proxy.block_quic_udp_443 = rep.enabled;
+                    self.quic_firewall_note = Some(format!("{}\n{}", rep.message, rep.manual_cmd));
+                    self.sync_config();
+                    self.status_banner = Some((false, rep.message));
+                }
+                Err(e) => {
+                    self.status_banner = Some((true, e));
+                }
+            },
             Message::ToggleAutoPinningBypass(v) => {
                 self.config.proxy.auto_pinning_bypass = v;
                 self.sync_config();
@@ -807,6 +904,33 @@ impl RenoApp {
                 self.service.clear_auto_bypassed_domains();
                 self.auto_bypassed_domains.clear();
                 self.status_banner = Some((false, "Cleared learned cert-pinning bypass list.".into()));
+            }
+            Message::SetAppFilterMode(mode) => {
+                self.config.proxy.app_filter_mode = mode;
+                self.sync_config();
+            }
+            Message::NewAppEntryChanged(s) => self.new_app_entry = s,
+            Message::AddAppEntry => {
+                let norm = normalize_app_name(&self.new_app_entry);
+                if !norm.is_empty() {
+                    let list = match self.config.proxy.app_filter_mode {
+                        AppFilterMode::AllExceptBypassed => &mut self.config.proxy.app_bypass_list,
+                        AppFilterMode::OnlyIncluded => &mut self.config.proxy.app_include_list,
+                    };
+                    if !list.contains(&norm) {
+                        list.push(norm);
+                        self.new_app_entry.clear();
+                        self.sync_config();
+                    }
+                }
+            }
+            Message::RemoveAppEntry(name) => {
+                let list = match self.config.proxy.app_filter_mode {
+                    AppFilterMode::AllExceptBypassed => &mut self.config.proxy.app_bypass_list,
+                    AppFilterMode::OnlyIncluded => &mut self.config.proxy.app_include_list,
+                };
+                list.retain(|x| x != &name);
+                self.sync_config();
             }
             Message::ToggleDnsEnabled(v) => {
                 self.config.dns.enabled = v;
@@ -873,6 +997,36 @@ impl RenoApp {
                     Message::RootCaInstalled,
                 );
             }
+            Message::UpgradeCaToP384 => match CertAuthority::regenerate_p384(&self.paths) {
+                Ok(new_ca) => {
+                    self.ca_fingerprint = new_ca.fingerprint_sha256();
+                    let path = new_ca.cert_pem_path().to_path_buf();
+                    self.service.swap_ca(new_ca);
+                    self.status_banner = Some((
+                        false,
+                        "Generated ECDSA P-384 (SHA-384) Root CA — installing into OS & browser trust stores..."
+                            .into(),
+                    ));
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let report = reno_platform::install_root_ca(&path)
+                                    .map_err(|e| e.to_string())?;
+                                let trusted = report.installed_automatically
+                                    || reno_platform::is_root_ca_trusted();
+                                Ok((report, trusted))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        Message::RootCaInstalled,
+                    );
+                }
+                Err(e) => {
+                    self.status_banner =
+                        Some((true, format!("Failed to generate ECDSA P-384 CA: {e}")));
+                }
+            },
             Message::RootCaInstalled(res) => match res {
                 Ok((report, trusted)) => {
                     let summary = report.summary.clone();
@@ -940,6 +1094,78 @@ impl RenoApp {
                 self.config.ui.auto_update_hours = hours;
                 self.save_config();
             }
+            Message::ToggleAutoCheckAppUpdates(v) => {
+                self.config.ui.auto_check_app_updates = v;
+                self.save_config();
+            }
+            Message::CheckForAppUpdate => {
+                self.app_update_state = AppUpdateState::Checking;
+                return Task::perform(
+                    reno_platform::check_for_app_update(env!("CARGO_PKG_VERSION")),
+                    |res| Message::AppUpdateChecked(res, true),
+                );
+            }
+            Message::AppUpdateChecked(res, manual) => match res {
+                Ok(Some(info)) => {
+                    let msg = format!(
+                        "RenoAdblock v{} is available (current: v{}).",
+                        info.latest_version, info.current_version
+                    );
+                    self.app_update_state = AppUpdateState::Available(info);
+                    if manual {
+                        self.status_banner = Some((false, msg));
+                    }
+                }
+                Ok(None) => {
+                    self.app_update_state = AppUpdateState::UpToDate;
+                    if manual {
+                        self.status_banner = Some((
+                            false,
+                            format!(
+                                "RenoAdblock v{} is already the latest version.",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    if manual {
+                        self.app_update_state = AppUpdateState::Error(e.clone());
+                        self.status_banner = Some((true, e));
+                    } else {
+                        self.app_update_state = AppUpdateState::Idle;
+                    }
+                }
+            },
+            Message::InstallAppUpdate => {
+                if let AppUpdateState::Available(info) = self.app_update_state.clone() {
+                    let ver = info.latest_version.clone();
+                    self.app_update_state = AppUpdateState::Installing(ver.clone());
+                    self.status_banner = Some((
+                        false,
+                        format!("Downloading and verifying RenoAdblock v{ver}..."),
+                    ));
+                    return Task::perform(
+                        async move { reno_platform::download_and_install_update(&info).await },
+                        Message::AppUpdateInstalled,
+                    );
+                }
+            }
+            Message::AppUpdateInstalled(res) => match res {
+                Ok(plan) => {
+                    self.status_banner = Some((false, plan.message.clone()));
+                    if plan.should_exit_now {
+                        self.cleanup_on_exit();
+                        self._instance_guard = None;
+                        return iced::exit();
+                    }
+                    self.app_update_state = AppUpdateState::Idle;
+                }
+                Err(e) => {
+                    self.app_update_state = AppUpdateState::Error(e.clone());
+                    self.status_banner = Some((true, format!("Update failed: {e}")));
+                }
+            },
             Message::ExportConfigBackup => match self.paths.export_backup(&self.config) {
                 Ok(path) => {
                     self.status_banner = Some((

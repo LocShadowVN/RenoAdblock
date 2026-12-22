@@ -5,8 +5,8 @@ use crate::parser::{
 };
 use crate::removeparam::strip_url_params;
 use crate::types::{
-    CosmeticResult, MatchedRule, NetworkDecision, ReplaceAction, RequestContext, ResourceType,
-    ResponseDirectives, ScriptletCall,
+    CosmeticResult, HtmlFilterAction, HtmlFilterSpec, MatchedRule, NetworkDecision, ReplaceAction,
+    RequestContext, ResourceType, ResponseDirectives, ScriptletCall,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -163,6 +163,7 @@ impl FilterEngineBuilder {
         let mut generic_css: Vec<String> = Vec::new();
         let mut generic_procedural: Vec<String> = Vec::new();
         let mut generic_scriptlets: Vec<ScriptletCall> = Vec::new();
+        let mut generic_html_rules: Vec<HtmlFilterAction> = Vec::new();
         let mut domain_cosmetic: HashMap<String, Vec<usize>> = HashMap::new();
         let mut conditional_cosmetic: Vec<usize> = Vec::new();
         let mut cosmetic_exceptions: Vec<CosmeticRule> = Vec::new();
@@ -183,6 +184,11 @@ impl FilterEngineBuilder {
                     CosmeticKind::CssInjection(css) => generic_css.push(css.clone()),
                     CosmeticKind::Procedural(proc_sel) => generic_procedural.push(proc_sel.clone()),
                     CosmeticKind::Scriptlet(sc) => generic_scriptlets.push(sc.clone()),
+                    CosmeticKind::HtmlFilter(spec) => generic_html_rules.push(HtmlFilterAction {
+                        spec: spec.clone(),
+                        raw: rule.raw.clone(),
+                        filter_list: rule.filter_list.clone(),
+                    }),
                 }
             } else {
                 let idx = cosmetic_active.len();
@@ -203,6 +209,7 @@ impl FilterEngineBuilder {
             + generic_css.len()
             + generic_procedural.len()
             + generic_scriptlets.len()
+            + generic_html_rules.len()
             + cosmetic_active.len();
         let total_rules = pure_domains.len()
             + blocking_rules.len()
@@ -241,6 +248,7 @@ impl FilterEngineBuilder {
             generic_css,
             generic_procedural,
             generic_scriptlets,
+            generic_html_rules,
             cosmetic_active,
             domain_cosmetic,
             conditional_cosmetic,
@@ -317,6 +325,7 @@ pub struct FilterEngine {
     generic_css: Vec<String>,
     generic_procedural: Vec<String>,
     generic_scriptlets: Vec<ScriptletCall>,
+    generic_html_rules: Vec<HtmlFilterAction>,
     cosmetic_active: Vec<CosmeticRule>,
     domain_cosmetic: HashMap<String, Vec<usize>>,
     conditional_cosmetic: Vec<usize>,
@@ -346,6 +355,61 @@ impl FilterEngine {
             && self.host_in_allowlist(src)
         {
             return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `raw_host` has any domain-anchored `$redirect` surrogate rule or
+    /// network exception rule that should be evaluated inside HTTPS MITM rather than fast-blocked at CONNECT.
+    pub fn has_mitm_override_for_host(&self, raw_host: &str) -> bool {
+        let host = normalize_host(raw_host);
+        if host.is_empty() {
+            return false;
+        }
+        for anc in host_ancestors(&host) {
+            if let Some(indices) = self.blocking_index.by_domain.get(anc)
+                && indices.iter().any(|&i| self.blocking_rules[i].redirect.is_some())
+            {
+                return true;
+            }
+            if let Some(indices) = self.exception_index.by_domain.get(anc)
+                && indices.iter().any(|&i| {
+                    let r = &self.exception_rules[i];
+                    !r.elemhide_exception && !r.generichide_exception
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if Stealth Mode should be bypassed for this request (allowlist, `$document`, or `$stealth` exception).
+    pub fn is_stealth_disabled(&self, ctx: &RequestContext) -> bool {
+        if self.is_allowlisted(&ctx.host, ctx.source_host.as_deref()) {
+            return true;
+        }
+        let url_lower = ctx.url.to_ascii_lowercase();
+        for idx in self.exception_index.collect_candidates(&ctx.host, &url_lower) {
+            let rule = &self.exception_rules[idx];
+            if (rule.document_exception || rule.stealth_exception)
+                && rule_matches(rule, ctx, &url_lower)
+            {
+                return true;
+            }
+        }
+        if let Some(src) = &ctx.source_host {
+            let doc_ctx =
+                RequestContext::new(format!("https://{src}/"), src, None, ResourceType::Document);
+            let doc_lower = doc_ctx.url.to_ascii_lowercase();
+            for idx in self.exception_index.collect_candidates(src, &doc_lower) {
+                let rule = &self.exception_rules[idx];
+                if (rule.document_exception || rule.stealth_exception)
+                    && rule_matches(rule, &doc_ctx, &doc_lower)
+                {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -739,6 +803,7 @@ impl FilterEngine {
         let mut excluded_css: HashSet<&str> = HashSet::new();
         let mut excluded_procedural: HashSet<&str> = HashSet::new();
         let mut excluded_scriptlets: HashSet<&str> = HashSet::new();
+        let mut excluded_html: HashSet<&HtmlFilterSpec> = HashSet::new();
         for exc in &self.cosmetic_exceptions {
             if domain_constraints_match(&exc.domains, &host) {
                 match &exc.kind {
@@ -754,6 +819,9 @@ impl FilterEngine {
                     CosmeticKind::Scriptlet(sc) => {
                         excluded_scriptlets.insert(sc.name.as_str());
                     }
+                    CosmeticKind::HtmlFilter(spec) => {
+                        excluded_html.insert(spec);
+                    }
                 }
             }
         }
@@ -763,6 +831,7 @@ impl FilterEngine {
         let mut css_injections = Vec::new();
         let mut procedural_selectors = Vec::new();
         let mut scriptlets = Vec::new();
+        let mut html_rules = Vec::new();
 
         if !generichide_disabled {
             for sel in self.generic_hide.iter().take(500) {
@@ -783,6 +852,11 @@ impl FilterEngine {
             for sc in &self.generic_scriptlets {
                 if !excluded_scriptlets.contains(sc.name.as_str()) {
                     scriptlets.push(sc.clone());
+                }
+            }
+            for hr in &self.generic_html_rules {
+                if !excluded_html.contains(&hr.spec) {
+                    html_rules.push(hr.clone());
                 }
             }
         }
@@ -821,6 +895,15 @@ impl FilterEngine {
                         scriptlets.push(sc.clone());
                     }
                 }
+                CosmeticKind::HtmlFilter(spec) => {
+                    if !excluded_html.contains(spec) {
+                        html_rules.push(HtmlFilterAction {
+                            spec: spec.clone(),
+                            raw: rule.raw.clone(),
+                            filter_list: rule.filter_list.clone(),
+                        });
+                    }
+                }
             }
         }
 
@@ -829,6 +912,7 @@ impl FilterEngine {
             css_injections,
             procedural_selectors,
             scriptlets,
+            html_rules,
             elemhide_disabled: false,
             generichide_disabled,
         }
@@ -1196,5 +1280,54 @@ news.example##article:has-text(Sponsored):upward(1)
             ))
             .is_blocked());
         assert_eq!(engine.blocking_index.fallback.len(), 1);
+    }
+
+    #[test]
+    fn html_filtering_mitm_override_stealth_exception_and_new_scriptlets_work() {
+        let rules = r#"
+||analytics.example^
+||analytics.example/tracker.js$script,redirect=google-analytics_analytics.js
+@@||trusted.example^$stealth
+news.example$$script[tag-content="antiAdblock"][max-length="500"]
+news.example$@$script[tag-content="allowedScript"]
+news.example#%#//scriptlet('remove-node-text', 'script', 'adblockWall')
+news.example#%#//scriptlet('spoof-css', '.ad-bait', 'display', 'block')
+news.example#%#//scriptlet('xml-prune', 'Ad', '', '/vast.xml')
+news.example#%#//scriptlet('m3u-prune', 'ad_segment', '.m3u8')
+"#;
+        let mut b = FilterEngineBuilder::new();
+        b.add_filter_list("v1.1", rules);
+        let engine = b.build();
+
+        assert!(engine.has_mitm_override_for_host("analytics.example"));
+        assert!(!engine.has_mitm_override_for_host("pure-unknown.example"));
+
+        let stealth_ctx = RequestContext::new(
+            "https://trusted.example/page",
+            "trusted.example",
+            None,
+            ResourceType::Document,
+        );
+        assert!(engine.is_stealth_disabled(&stealth_ctx));
+
+        let cos = engine.cosmetic_for_host("news.example", "https://news.example/");
+        assert_eq!(cos.html_rules.len(), 1);
+        assert_eq!(cos.html_rules[0].spec.tag, "script");
+        assert_eq!(
+            cos.html_rules[0].spec.tag_content.as_deref(),
+            Some("antiAdblock")
+        );
+        assert_eq!(cos.scriptlets.len(), 4);
+        for sc in &cos.scriptlets {
+            assert!(
+                crate::render_scriptlet(sc).is_some(),
+                "scriptlet {} should render",
+                sc.name
+            );
+        }
+
+        assert_eq!(lookup_surrogate("gpt").canonical_name, "googletagservices-gpt");
+        assert_eq!(lookup_surrogate("fb-fbevents").canonical_name, "fb-fbevents");
+        assert_eq!(lookup_surrogate("noopvast-2.0").canonical_name, "noopvast-2.0");
     }
 }

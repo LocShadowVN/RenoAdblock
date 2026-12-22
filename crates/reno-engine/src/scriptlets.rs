@@ -48,7 +48,7 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
             ))
         }
 
-        "set-constant" | "set" => {
+        "set-constant" | "trusted-set-constant" | "set" => {
             let prop = arg(0);
             let val = if call.args.len() > 1 {
                 arg(1)
@@ -76,8 +76,9 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 "noopPromiseReject" => "function(){return Promise.reject();}",
                 _ => return None,
             };
+            // Traps both existing properties and late assignments to parent objects (e.g. ytInitialPlayerResponse.adPlacements)
             Some(format!(
-                "(function(){{try{{var p={prop:?}.split('.');var o=window;for(var i=0;i<p.length-1;i++){{if(!o[p[i]])o[p[i]]={{}};o=o[p[i]];}}Object.defineProperty(o,p[p.length-1],{{value:{js_val},writable:false,configurable:true}});}}catch(e){{}}}})();"
+                "(function(){{try{{var parts={prop:?}.split('.');var trap=function(obj,idx){{var k=parts[idx];if(idx===parts.length-1){{try{{Object.defineProperty(obj,k,{{get:function(){{return {js_val};}},set:function(){{}},configurable:true}});}}catch(e){{}}return;}}var cur=obj[k];if(cur&&typeof cur==='object'){{trap(cur,idx+1);}}try{{Object.defineProperty(obj,k,{{get:function(){{return cur;}},set:function(v){{cur=v;if(v&&typeof v==='object')trap(v,idx+1);}},configurable:true}});}}catch(e){{}}}};trap(window,0);}}catch(e){{}}}})();"
             ))
         }
 
@@ -117,7 +118,7 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 return None;
             }
             Some(format!(
-                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean);var prune=function(obj){{if(!obj||typeof obj!=='object')return obj;paths.forEach(function(p){{var parts=p.split('.'),cur=obj;for(var i=0;i<parts.length-1;i++){{if(!cur||typeof cur!=='object')return;cur=cur[parts[i]];}}if(cur&&typeof cur==='object')delete cur[parts[parts.length-1]];}});return obj;}};var orig=JSON.parse;JSON.parse=function(){{var r=orig.apply(this,arguments);try{{return prune(r);}}catch(e){{return r;}}}};}})();"
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean);var del=function(o,parts,i){{if(!o||typeof o!=='object')return;var k=parts[i];if(k==='[]'||k==='*'){{var vals=Array.isArray(o)?o:Object.values(o);for(var j=0;j<vals.length;j++){{if(i===parts.length-1)delete o[j];else del(vals[j],parts,i+1);}}return;}}if(i===parts.length-1){{delete o[k];}}else{{del(o[k],parts,i+1);}}}};var prune=function(obj){{if(!obj||typeof obj!=='object')return obj;paths.forEach(function(p){{del(obj,p.split('.'),0);}});return obj;}};var orig=JSON.parse;JSON.parse=function(){{var r=orig.apply(this,arguments);try{{return prune(r);}}catch(e){{return r;}}}};}})();"
             ))
         }
 
@@ -128,7 +129,7 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 return None;
             }
             Some(format!(
-                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{var ks=p.split('.'),c=o;for(var i=0;i<ks.length-1;i++){{if(!c||typeof c!=='object')return;c=c[ks[i]];}}if(c&&typeof c==='object')delete c[ks[ks.length-1]];}});return o;}};var of=window.fetch;if(!of)return;window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(urlF&&u.indexOf(urlF)===-1)return res;var origJson=res.json.bind(res);res.json=function(){{return origJson().then(prune);}};return res;}});}};}})();"
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var del=function(o,parts,i){{if(!o||typeof o!=='object')return;var k=parts[i];if(k==='[]'||k==='*'){{var vals=Array.isArray(o)?o:Object.values(o);for(var j=0;j<vals.length;j++){{if(i===parts.length-1)delete o[j];else del(vals[j],parts,i+1);}}return;}}if(i===parts.length-1){{delete o[k];}}else{{del(o[k],parts,i+1);}}}};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{del(o,p.split('.'),0);}});return o;}};var of=window.fetch;if(!of)return;window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(urlF&&u.indexOf(urlF)===-1)return res;var origJson=res.json.bind(res);res.json=function(){{return origJson().then(prune);}};var origText=res.text.bind(res);res.text=function(){{return origText().then(function(t){{try{{return JSON.stringify(prune(JSON.parse(t)));}}catch(e){{return t;}}}});}};return res;}});}};}})();"
             ))
         }
 
@@ -139,7 +140,7 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
                 return None;
             }
             Some(format!(
-                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{var ks=p.split('.'),c=o;for(var i=0;i<ks.length-1;i++){{if(!c||typeof c!=='object')return;c=c[ks[i]];}}if(c&&typeof c==='object')delete c[ks[ks.length-1]];}});return o;}};var open=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{this._renoUrl=String(u||'');return open.apply(this,arguments);}};var desc=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseText');if(desc&&desc.get){{Object.defineProperty(XMLHttpRequest.prototype,'responseText',{{get:function(){{var txt=desc.get.call(this);if(!urlF||String(this._renoUrl||'').indexOf(urlF)!==-1){{try{{return JSON.stringify(prune(JSON.parse(txt)));}}catch(e){{}}}}return txt;}}}});}}}})();"
+                "(function(){{var paths={props:?}.split(/\\s+/).filter(Boolean),urlF={url_match:?};var del=function(o,parts,i){{if(!o||typeof o!=='object')return;var k=parts[i];if(k==='[]'||k==='*'){{var vals=Array.isArray(o)?o:Object.values(o);for(var j=0;j<vals.length;j++){{if(i===parts.length-1)delete o[j];else del(vals[j],parts,i+1);}}return;}}if(i===parts.length-1){{delete o[k];}}else{{del(o[k],parts,i+1);}}}};var prune=function(o){{if(!o||typeof o!=='object')return o;paths.forEach(function(p){{del(o,p.split('.'),0);}});return o;}};var open=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){{this._renoUrl=String(u||'');return open.apply(this,arguments);}};var desc=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseText');if(desc&&desc.get){{Object.defineProperty(XMLHttpRequest.prototype,'responseText',{{get:function(){{var txt=desc.get.call(this);if(!urlF||String(this._renoUrl||'').indexOf(urlF)!==-1){{try{{return JSON.stringify(prune(JSON.parse(txt)));}}catch(e){{}}}}return txt;}}}});}}}})();"
             ))
         }
 
@@ -263,6 +264,108 @@ pub fn render_scriptlet(call: &ScriptletCall) -> Option<String> {
             ))
         }
 
+        "remove-node-text" | "rmnt" => {
+            let node_name = arg(0);
+            let needle = arg(1);
+            if node_name.is_empty() || needle.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var tag={node_name:?}.toLowerCase(),n={needle:?};var run=function(){{try{{document.querySelectorAll(tag).forEach(function(el){{if((el.textContent||'').indexOf(n)!==-1)el.remove();}});}}catch(e){{}}}};run();new MutationObserver(run).observe(document.documentElement||document,{{childList:true,subtree:true}});}})();"
+            ))
+        }
+
+        "spoof-css" => {
+            let sel = arg(0);
+            let prop = arg(1);
+            let val = arg(2);
+            if sel.is_empty() || prop.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var sel={sel:?},prop={prop:?},val={val:?};var orig=window.getComputedStyle;if(!orig)return;window.getComputedStyle=function(el,pseudo){{var cs=orig.call(window,el,pseudo);try{{if(el&&el.matches&&el.matches(sel)){{return new Proxy(cs,{{get:function(t,k){{if(k===prop)return val;if(k==='getPropertyValue')return function(p){{return p===prop?val:t.getPropertyValue(p);}};var v=t[k];return typeof v==='function'?v.bind(t):v;}}}});}}}}catch(e){{}}return cs;}};}})();"
+            ))
+        }
+
+        "set-attr" | "trusted-set-attr" => {
+            let sel = arg(0);
+            let attr = arg(1);
+            let val = arg(2);
+            if sel.is_empty() || attr.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var sel={sel:?},a={attr:?},v={val:?};var run=function(){{try{{document.querySelectorAll(sel).forEach(function(el){{el.setAttribute(a,v);}});}}catch(e){{}}}};run();document.addEventListener('DOMContentLoaded',run);new MutationObserver(run).observe(document.documentElement||document,{{childList:true,subtree:true}});}})();"
+            ))
+        }
+
+        "prevent-element-src-loading" => {
+            let tag = arg(0);
+            let needle = arg(1);
+            if tag.is_empty() || needle.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var tag={tag:?}.toUpperCase(),n={needle:?};var proto=tag==='SCRIPT'?HTMLScriptElement.prototype:(tag==='IFRAME'?HTMLIFrameElement.prototype:HTMLImageElement.prototype);var desc=Object.getOwnPropertyDescriptor(proto,'src');if(desc&&desc.set){{Object.defineProperty(proto,'src',{{get:desc.get,set:function(v){{if(String(v||'').indexOf(n)!==-1)return;return desc.set.call(this,v);}},configurable:true}});}}}})();"
+            ))
+        }
+
+        "prevent-refresh" | "refresh-defuser" => Some(
+            "(function(){try{document.querySelectorAll('meta[http-equiv=\"refresh\" i]').forEach(function(m){m.remove();});window.stop&&document.querySelector('meta[http-equiv=\"refresh\" i]')&&window.stop();}catch(e){}})();".to_string(),
+        ),
+
+        "strip-fetch-query-parameter" => {
+            let param = arg(0);
+            let url_match = arg(1);
+            if param.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var p={param:?},uF={url_match:?};var of=window.fetch;if(!of)return;window.fetch=function(inp,init){{try{{var raw=typeof inp==='string'?inp:(inp&&inp.url||'');if(raw&&(!uF||raw.indexOf(uF)!==-1)){{var u=new URL(raw,location.href);if(u.searchParams.has(p)){{u.searchParams.delete(p);if(typeof inp==='string')inp=u.toString();else inp=new Request(u.toString(),inp);}}}}}}catch(e){{}}return of.call(this,inp,init);}};}})();"
+            ))
+        }
+
+        "replace-fetch-response" | "trusted-replace-fetch-response" => {
+            let needle = arg(0);
+            let repl = arg(1);
+            let url_match = arg(2);
+            if needle.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var n={needle:?},r={repl:?},uF={url_match:?};var of=window.fetch;if(!of)return;window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(uF&&u.indexOf(uF)===-1)return res;var ot=res.text.bind(res);res.text=function(){{return ot().then(function(t){{return t.split(n).join(r);}});}};return res;}});}};}})();"
+            ))
+        }
+
+        "xml-prune" => {
+            let selector = arg(0);
+            let url_match = arg(2);
+            if selector.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var sel={selector:?},uF={url_match:?};var pruneXml=function(txt){{try{{var d=new DOMParser().parseFromString(txt,'text/xml');var hit=false;d.querySelectorAll(sel).forEach(function(n){{n.remove();hit=true;}});return hit?new XMLSerializer().serializeToString(d):txt;}}catch(e){{return txt;}}}};var of=window.fetch;if(of){{window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(uF&&u.indexOf(uF)===-1)return res;var ot=res.text.bind(res);res.text=function(){{return ot().then(pruneXml);}};return res;}});}};}}}})();"
+            ))
+        }
+
+        "m3u-prune" => {
+            let needle = arg(0);
+            let url_match = arg(1);
+            if needle.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "(function(){{var n={needle:?},uF={url_match:?};var clean=function(txt){{if(txt.indexOf('#EXTM3U')===-1)return txt;var lines=txt.split(/\\r?\\n/),out=[];for(var i=0;i<lines.length;i++){{if(lines[i].indexOf(n)!==-1){{if(out.length&&out[out.length-1].indexOf('#EXTINF')===0)out.pop();continue;}}out.push(lines[i]);}}return out.join('\\n');}};var of=window.fetch;if(of){{window.fetch=function(inp,init){{var u=typeof inp==='string'?inp:(inp&&inp.url||'');return of.apply(this,arguments).then(function(res){{if(uF&&u.indexOf(uF)===-1)return res;var ot=res.text.bind(res);res.text=function(){{return ot().then(clean);}};return res;}});}};}}}})();"
+            ))
+        }
+
+        "close-window" | "window-close-if" => {
+            let needle = arg(0);
+            Some(format!(
+                "(function(){{try{{var n={needle:?};if(!n||location.href.indexOf(n)!==-1)window.close();}}catch(e){{}}}})();"
+            ))
+        }
+
         _ => None,
     }
 }
@@ -373,15 +476,23 @@ fn render_procedural_extended_css(rules: &[String]) -> Option<String> {
     ))
 }
 
-/// Builds `<style>` + `<script>` payload to inject before `</head>` in HTML documents.
-pub fn build_html_injection_payload(
+/// Separated `<script>` (injected at the very start of `<head>`) and `<style>`
+/// (injected before `</head>`), with optional CSP `nonce` attributes for strict CSP compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtmlInjectionParts {
+    pub head_start_script: Option<String>,
+    pub head_end_style: Option<String>,
+}
+
+/// Builds separated CSP-aware `<script>` (earliest execution) and `<style>` (highest cascade) payloads.
+pub fn build_html_injection_parts(
     cosmetic: &CosmeticResult,
     block_webrtc: bool,
     block_topics: bool,
     enable_extended_css: bool,
-) -> Option<String> {
-    let mut out = String::new();
-
+    script_nonce: Option<&str>,
+    style_nonce: Option<&str>,
+) -> Option<HtmlInjectionParts> {
     // 1. Standard CSS Element Hiding + Extended CSS style injections
     let mut css = String::new();
     if !cosmetic.hide_selectors.is_empty() {
@@ -404,11 +515,18 @@ pub fn build_html_injection_payload(
         }
     }
 
-    if !css.is_empty() {
-        out.push_str("<style data-renoadblock=\"cosmetic\">");
-        out.push_str(&css);
-        out.push_str("</style>");
-    }
+    let head_end_style = if !css.is_empty() {
+        let mut s = String::with_capacity(css.len() + 96);
+        match style_nonce.filter(|n| is_safe_nonce(n)) {
+            Some(n) => s.push_str(&format!("<style data-renoadblock=\"cosmetic\" nonce=\"{n}\">")),
+            None => s.push_str("<style data-renoadblock=\"cosmetic\">"),
+        }
+        s.push_str(&css);
+        s.push_str("</style>");
+        Some(s)
+    } else {
+        None
+    };
 
     // 2. Privacy, anti-adblock scriptlets, and Procedural ExtendedCSS runtime
     let mut js = String::new();
@@ -437,15 +555,60 @@ pub fn build_html_injection_payload(
         js.push('\n');
     }
 
-    if !js.is_empty() {
-        out.push_str("<script data-renoadblock=\"scriptlets\">");
-        out.push_str(&js);
-        out.push_str("</script>");
-    }
+    let head_start_script = if !js.is_empty() {
+        let mut s = String::with_capacity(js.len() + 96);
+        match script_nonce.filter(|n| is_safe_nonce(n)) {
+            Some(n) => s.push_str(&format!(
+                "<script data-renoadblock=\"scriptlets\" nonce=\"{n}\">"
+            )),
+            None => s.push_str("<script data-renoadblock=\"scriptlets\">"),
+        }
+        s.push_str(&js);
+        s.push_str("</script>");
+        Some(s)
+    } else {
+        None
+    };
 
-    if out.is_empty() {
+    if head_start_script.is_none() && head_end_style.is_none() {
         None
     } else {
-        Some(out)
+        Some(HtmlInjectionParts {
+            head_start_script,
+            head_end_style,
+        })
     }
+}
+
+fn is_safe_nonce(nonce: &str) -> bool {
+    !nonce.is_empty()
+        && nonce.len() <= 128
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+/// Builds combined `<style>` + `<script>` payload (convenience wrapper).
+pub fn build_html_injection_payload(
+    cosmetic: &CosmeticResult,
+    block_webrtc: bool,
+    block_topics: bool,
+    enable_extended_css: bool,
+) -> Option<String> {
+    let parts = build_html_injection_parts(
+        cosmetic,
+        block_webrtc,
+        block_topics,
+        enable_extended_css,
+        None,
+        None,
+    )?;
+    let mut out = String::new();
+    if let Some(style) = parts.head_end_style {
+        out.push_str(&style);
+    }
+    if let Some(script) = parts.head_start_script {
+        out.push_str(&script);
+    }
+    Some(out)
 }
