@@ -84,7 +84,8 @@ impl Default for ProxyConfig {
         Self {
             bind_addr: "127.0.0.1".to_string(),
             port: 8888,
-            https_filtering: true,
+            // Start in safe SNI/Domain mode until the user installs & trusts the local Root CA
+            https_filtering: false,
             auto_system_proxy: false,
             http2_enabled: true,
             auto_pinning_bypass: true,
@@ -343,11 +344,11 @@ pub fn default_subscriptions() -> Vec<FilterSubscription> {
         },
         FilterSubscription {
             id: "adguard-tracking".to_string(),
-            name: "AdGuard Tracking Protection".to_string(),
-            description: "Comprehensive list of online counters, web analytics, and $removeparam tracking strippers.".to_string(),
+            name: "AdGuard Tracking Protection (Full)".to_string(),
+            description: "Extra-large 500k+ rule list of online counters, analytics, and $removeparam strippers (optional, uses more RAM).".to_string(),
             url: "https://filters.adtidy.org/extension/ublock/filters/3.txt".to_string(),
             category: FilterCategory::Privacy,
-            enabled: true,
+            enabled: false,
             builtin: false,
             rule_count: 0,
             last_updated: None,

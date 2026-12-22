@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 license = "MIT"
 authors = ["RenoAdblock Contributors"]
@@ -31,7 +31,7 @@ http-body-util = "0.1"
 httparse = "1"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "fira-sans", "x11", "wayland", "linux-theme-detection"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "tokio", "svg", "fira-sans", "x11", "wayland", "linux-theme-detection"] }
 idna = "1"
 ksni = { version = "0.3", features = ["blocking"] }
 lru = "0.16"

@@ -83,15 +83,19 @@ fn build_sidebar(
     lang: Language,
     t: PaletteTokens,
 ) -> Element<'_, Message> {
-    let shield_color = if app.config.protection_enabled {
-        t.accent
+    let (shield_color, shield_bg, shield_label) = if !app.config.protection_enabled {
+        (t.warning, t.warning_soft, tr(lang, "Paused", "Tạm dừng"))
+    } else if !app.system_proxy_enabled {
+        (t.warning, t.warning_soft, tr(lang, "Setup Needed", "Cần bật Proxy"))
+    } else if app.ca_trusted && app.config.proxy.https_filtering {
+        (t.accent, t.accent_soft, tr(lang, "Full Shield", "Bảo vệ toàn diện"))
     } else {
-        t.warning
+        (t.info, t.info_soft, tr(lang, "Domain Mode", "Chế độ tên miền"))
     };
 
     let brand = row![
         container(icons::icon(
-            if app.config.protection_enabled {
+            if app.config.protection_enabled && app.system_proxy_enabled {
                 icons::SHIELD_CHECK
             } else {
                 icons::SHIELD_OFF
@@ -100,23 +104,10 @@ fn build_sidebar(
             shield_color
         ))
         .padding(8)
-        .style(theme::pill_badge_style(
-            if app.config.protection_enabled {
-                t.accent_soft
-            } else {
-                t.warning_soft
-            },
-            shield_color
-        )),
+        .style(theme::pill_badge_style(shield_bg, shield_color)),
         column![
             text("RenoAdblock").size(18).color(t.fg),
-            text(if app.config.protection_enabled {
-                tr(lang, "Shield Active", "Đang bảo vệ")
-            } else {
-                tr(lang, "Shield Paused", "Đang tạm dừng")
-            })
-            .size(12)
-            .color(shield_color),
+            text(shield_label).size(12).color(shield_color),
         ]
         .spacing(2),
     ]
@@ -226,7 +217,7 @@ fn build_sidebar(
         ]
         .spacing(8),
         text(format!(
-            "v1.0.1 • {}",
+            "v1.0.2 • {}",
             reno_platform::platform_name()
         ))
         .size(11)

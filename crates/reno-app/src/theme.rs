@@ -2,7 +2,7 @@
 //! Style: Minimalism & Swiss Style — "Shield Dark + Connected Green" & "Trust Light + Emerald"
 
 use iced::widget::{button, container, rule, text_editor, text_input, toggler};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Shadow, Theme};
 use reno_core::ThemeMode;
 
 #[derive(Debug, Clone, Copy)]
@@ -130,13 +130,9 @@ pub fn card_style(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
             width: 1.0,
             radius: 12.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if mode == ThemeMode::Dark { 0.22 } else { 0.06 }),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 10.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(t.fg),
-        snap: false,
+        snap: true,
     }
 }
 
@@ -147,19 +143,11 @@ pub fn hero_card_style(mode: ThemeMode, active: bool) -> impl Fn(&Theme) -> cont
         border: Border {
             color: if active { t.accent } else { t.warning },
             width: 1.5,
-            radius: 16.0.into(),
+            radius: 14.0.into(),
         },
-        shadow: Shadow {
-            color: if active {
-                Color::from_rgba(0.133, 0.773, 0.369, 0.14)
-            } else {
-                Color::from_rgba(0.961, 0.620, 0.043, 0.12)
-            },
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 18.0,
-        },
+        shadow: Shadow::default(),
         text_color: Some(t.fg),
-        snap: false,
+        snap: true,
     }
 }
 

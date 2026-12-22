@@ -11,18 +11,75 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     let lang = app.config.ui.language;
     let t = PaletteTokens::for_mode(mode);
     let protected = app.config.protection_enabled;
+    let routing_live = protected && app.system_proxy_enabled;
+    let full_https = routing_live && app.ca_trusted && app.config.proxy.https_filtering;
 
-    let shield_color = if protected { t.accent } else { t.warning };
-    let shield_bg = if protected {
-        t.accent_soft
+    let (shield_color, shield_bg, hero_title, hero_badge, hero_desc) = if !protected {
+        (
+            t.warning,
+            t.warning_soft,
+            tr(lang, "Protection is Paused", "Bảo vệ đang tạm dừng"),
+            tr(lang, "PAUSED", "TẠM DỪNG"),
+            tr(
+                lang,
+                "All requests pass through unfiltered. Toggle Master Shield ON to resume.",
+                "Mọi kết nối đang đi thẳng không lọc. Bật Khiên chính để tiếp tục chặn.",
+            ),
+        )
+    } else if !app.system_proxy_enabled {
+        (
+            t.warning,
+            t.warning_soft,
+            tr(
+                lang,
+                "Not Routing Traffic Yet — Enable System Proxy",
+                "Chưa chặn lưu lượng — Hãy bật Proxy hệ thống",
+            ),
+            tr(lang, "SETUP NEEDED", "CHƯA KÍCH HOẠT"),
+            tr(
+                lang,
+                "Proxy listener is ready on 127.0.0.1:8888, but browsers are not routed to it yet. Complete Step 1 & Step 2 below.",
+                "Proxy đã chạy sẵn tại 127.0.0.1:8888, nhưng trình duyệt chưa đi qua proxy. Bấm Bước 1 & Bước 2 bên dưới để kích hoạt thật.",
+            ),
+        )
+    } else if full_https {
+        (
+            t.accent,
+            t.accent_soft,
+            tr(
+                lang,
+                "Full Protection Active (HTTP + HTTPS + DNS)",
+                "Bảo vệ toàn diện đang hoạt động (HTTP + HTTPS + DNS)",
+            ),
+            tr(lang, "FULL SHIELD", "TOÀN DIỆN"),
+            tr(
+                lang,
+                "Blocking ads, trackers, YouTube/SPA ads, $removeparam tracking URLs, and CNAME cloaking.",
+                "Đang chặn quảng cáo, tracker, YouTube/SPA, xóa tham số theo dõi và chống CNAME cloaking.",
+            ),
+        )
     } else {
-        t.warning_soft
+        (
+            t.info,
+            t.info_soft,
+            tr(
+                lang,
+                "Active (Domain Mode) — Install Root CA for Deep HTTPS",
+                "Đang chặn theo tên miền — Cài Root CA để chặn sâu HTTPS",
+            ),
+            tr(lang, "DOMAIN MODE", "CƠ BẢN"),
+            tr(
+                lang,
+                "Ad/tracker domains are blocked via SNI. Click 'Install Root CA' to also unlock YouTube, Cosmetic CSS, and Stealth Mode on HTTPS.",
+                "Đã chặn tên miền quảng cáo/tracker qua SNI. Bấm 'Cài Root CA' để mở khóa lọc sâu HTTPS, YouTube, ẩn phần tử & Stealth Mode.",
+            ),
+        )
     };
 
     // 1. Hero Protection Shield Banner
     let hero_left = row![
         container(icons::icon(
-            if protected {
+            if routing_live {
                 icons::SHIELD_CHECK
             } else {
                 icons::SHIELD_OFF
@@ -34,34 +91,25 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
         .style(theme::pill_badge_style(shield_bg, shield_color)),
         column![
             row![
-                text(if protected {
-                    tr(lang, "Protection is Active", "Bảo vệ đang hoạt động")
-                } else {
-                    tr(lang, "Protection is Paused", "Bảo vệ đang tạm dừng")
-                })
-                .size(22)
-                .color(t.fg),
-                container(
-                    text(if protected {
-                        tr(lang, "LIVE", "TRỰC TIẾP")
-                    } else {
-                        tr(lang, "PAUSED", "TẠM DỪNG")
-                    })
-                    .size(11)
-                    .color(shield_color)
-                )
-                .padding([4, 10])
-                .style(theme::pill_badge_style(shield_bg, shield_color)),
+                text(hero_title).size(20).color(t.fg),
+                container(text(hero_badge).size(11).color(shield_color))
+                    .padding([4, 10])
+                    .style(theme::pill_badge_style(shield_bg, shield_color)),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
             text(format!(
-                "Proxy: {} ({} • H1/H2 • br/zstd)  •  DNS: {} ({})",
+                "Proxy: {} ({} • H1/H2 • br/zstd)  •  Root CA: {}  •  DNS: {} ({})",
                 app.service_status.proxy_addr,
                 if app.service_status.proxy_running {
-                    tr(lang, "listening", "đang chạy")
+                    tr(lang, "listening", "sẵn sàng")
                 } else {
                     tr(lang, "stopped", "đã dừng")
+                },
+                if app.ca_trusted {
+                    tr(lang, "Trusted", "Đã tin cậy")
+                } else {
+                    tr(lang, "Not installed", "Chưa cài")
                 },
                 app.service_status.dns_addr,
                 if app.service_status.dns_running {
@@ -70,15 +118,9 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
                     tr(lang, "off", "tắt")
                 }
             ))
-            .size(13)
-            .color(t.fg_muted),
-            text(tr(
-                lang,
-                "Blocking ads, trackers, telemetry, tracking URLs, and CNAME cloaking locally on your device.",
-                "Chặn quảng cáo, trình theo dõi, telemetry, tham số theo dõi URL và CNAME cloaking ngay trên máy."
-            ))
             .size(12)
             .color(t.fg_muted),
+            text(hero_desc).size(12).color(t.fg_muted),
         ]
         .spacing(5),
     ]
@@ -100,39 +142,52 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
         .align_y(Alignment::Center),
         row![
             button(
-                text(if app.system_proxy_enabled {
-                    tr(lang, "System Proxy: ON", "Proxy hệ thống: BẬT")
+                text(if app.ca_trusted {
+                    tr(lang, "1. Root CA: Trusted", "1. Root CA: Đã cài")
                 } else {
-                    tr(lang, "Enable System Proxy", "Bật Proxy hệ thống")
+                    tr(lang, "1. Install Root CA", "1. Cài Root CA")
                 })
                 .size(13)
             )
             .padding([8, 14])
             .style({
-                let enabled = app.system_proxy_enabled;
+                let trusted = app.ca_trusted;
                 move |th, st| {
-                    if enabled {
-                        theme::accent_button_style(mode)(th, st)
+                    if trusted {
+                        theme::ghost_button_style(mode, false)(th, st)
                     } else {
                         theme::primary_button_style(mode)(th, st)
                     }
                 }
             })
+            .on_press(Message::InstallRootCa),
+            button(
+                text(if app.system_proxy_enabled {
+                    tr(lang, "2. System Proxy: ON", "2. Proxy hệ thống: BẬT")
+                } else {
+                    tr(lang, "2. Enable System Proxy", "2. Bật Proxy hệ thống")
+                })
+                .size(13)
+            )
+            .padding([8, 14])
+            .style(theme::accent_button_style(mode))
             .on_press(Message::ToggleSystemProxy(!app.system_proxy_enabled)),
             button(
                 row![
                     icons::icon(icons::REFRESH, 15.0, t.fg),
                     text(if app.updating_filters {
-                        tr(lang, "Updating...", "Đang cập nhật...")
+                        tr(lang, "Updating...", "Đang tải...")
+                    } else if app.rebuilding_engine {
+                        tr(lang, "Compiling...", "Đang nạp...")
                     } else {
-                        tr(lang, "Update Filters", "Cập nhật bộ lọc")
+                        tr(lang, "Update Filters", "Cập nhật")
                     })
                     .size(13),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
             )
-            .padding([8, 14])
+            .padding([8, 12])
             .style(theme::ghost_button_style(mode, false))
             .on_press_maybe((!app.updating_filters).then_some(Message::UpdateAllFilters)),
         ]
@@ -148,7 +203,7 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     )
     .padding(22)
     .width(Length::Fill)
-    .style(theme::hero_card_style(mode, protected));
+    .style(theme::hero_card_style(mode, full_https));
 
     // 2. KPI Cards Row (4 equal columns)
     let kpis = row![
@@ -388,7 +443,7 @@ fn kpi_card<'a>(
 }
 
 fn quick_pill<'a>(
-    icon_bytes: &'static [u8],
+    icon_ref: icons::CachedIcon,
     title: &'a str,
     desc: &'a str,
     msg: Message,
@@ -397,7 +452,7 @@ fn quick_pill<'a>(
 ) -> Element<'a, Message> {
     button(
         row![
-            icons::icon(icon_bytes, 20.0, t.accent),
+            icons::icon(icon_ref, 20.0, t.accent),
             column![
                 text(title).size(13).color(t.fg),
                 text(desc).size(11).color(t.fg_muted),

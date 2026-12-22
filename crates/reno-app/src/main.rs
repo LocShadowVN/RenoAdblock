@@ -16,8 +16,9 @@ use tracing_subscriber::EnvFilter;
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,iced_winit=warn,sctk_adwaita=error")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                EnvFilter::new("info,iced_winit=warn,sctk_adwaita=error,wgpu_core=warn,wgpu_hal=warn,naga=warn")
+            }),
         )
         .init();
 
@@ -54,7 +55,7 @@ fn main() -> anyhow::Result<()> {
 
 fn subscription(_app: &RenoApp) -> Subscription<Message> {
     Subscription::batch([
-        iced::time::every(Duration::from_millis(800)).map(|_| Message::Tick),
+        iced::time::every(Duration::from_millis(1500)).map(|_| Message::Tick),
         window::close_requests().map(Message::WindowCloseRequested),
     ])
 }
@@ -123,7 +124,7 @@ fn run_headless() -> anyhow::Result<()> {
         service.start_or_restart(&config);
 
         tracing::info!(
-            "RenoAdblock v1.0.0 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
+            "RenoAdblock v1.0.2 headless running — Proxy http://{}:{} (H1+H2, br/zstd/gzip) | DNS udp://{}:{} | Press Ctrl+C to stop",
             config.proxy.bind_addr,
             config.proxy.port,
             config.dns.bind_addr,

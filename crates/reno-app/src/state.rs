@@ -128,6 +128,7 @@ pub enum Message {
     Tick,
     ToggleProtection(bool),
     ToggleSystemProxy(bool),
+    SystemProxyToggled(Result<SystemProxyReport, String>),
     ToggleTheme,
     SetLanguage(Language),
     ToggleChartPause,
@@ -196,6 +197,7 @@ pub enum Message {
     ApplyNetworkSettings,
     FlushDnsCache,
     InstallRootCa,
+    RootCaInstalled(Result<(CaInstallReport, bool), String>),
     OpenCertFolder,
     NewBypassDomainChanged(String),
     AddBypassDomain,
@@ -222,6 +224,7 @@ pub struct RenoApp {
     pub service_status: ServiceStatus,
     pub system_proxy_enabled: bool,
     pub system_proxy_note: Option<String>,
+    pub ca_trusted: bool,
     pub ca_fingerprint: String,
     pub ca_install_report: Option<CaInstallReport>,
 
@@ -282,24 +285,31 @@ impl RenoApp {
             }
         }
 
-        // Boot INSTANTLY (<50ms) with built-in starter rules so the window opens immediately;
-        // full cached EasyList/EasyPrivacy/AdGuard lists compile asynchronously in a background thread!
-        let starter_engine = build_starter_engine(&config);
         let ca = CertAuthority::load_or_create(&paths).expect("initialize local Root CA");
         let ca_fingerprint = ca.fingerprint_sha256();
+        let ca_trusted = reno_platform::is_root_ca_trusted();
+
+        // Never enable HTTPS MITM silently before Root CA is trusted, so browsers don't throw SSL errors
+        if !ca_trusted && config.proxy.https_filtering {
+            config.proxy.https_filtering = false;
+        }
+
+        let starter_engine = build_starter_engine(&config);
         let telemetry = TelemetryHub::new(5_000);
         let service = ProtectionService::new(starter_engine, config.clone(), ca, telemetry);
         service.start_or_restart(&config);
 
-        let mut system_proxy_enabled = false;
+        let mut system_proxy_enabled =
+            reno_platform::is_system_proxy_active(&config.proxy.bind_addr, config.proxy.port);
         let mut system_proxy_note = None;
         if config.proxy.auto_system_proxy
+            && !system_proxy_enabled
             && let Ok(rep) =
                 reno_platform::enable_system_proxy(&config.proxy.bind_addr, config.proxy.port)
-            {
-                system_proxy_enabled = rep.enabled;
-                system_proxy_note = Some(rep.message);
-            }
+        {
+            system_proxy_enabled = rep.enabled;
+            system_proxy_note = Some(rep.message);
+        }
 
         let _ = paths.save_config(&config);
         let stats = service.telemetry().snapshot();
@@ -322,6 +332,7 @@ impl RenoApp {
             service_status,
             system_proxy_enabled,
             system_proxy_note,
+            ca_trusted,
             ca_fingerprint,
             ca_install_report: None,
             chart_paused: false,
@@ -434,26 +445,35 @@ impl RenoApp {
                 self.sync_tray();
             }
             Message::ToggleSystemProxy(on) => {
-                let res: Result<SystemProxyReport, _> = if on {
-                    reno_platform::enable_system_proxy(
-                        &self.config.proxy.bind_addr,
-                        self.config.proxy.port,
-                    )
-                } else {
-                    reno_platform::disable_system_proxy()
-                };
-                match res {
-                    Ok(rep) => {
-                        self.system_proxy_enabled = rep.enabled;
-                        self.system_proxy_note = Some(rep.message.clone());
-                        self.status_banner = Some((false, rep.message));
-                        self.sync_tray();
-                    }
-                    Err(e) => {
-                        self.status_banner = Some((true, e.to_string()));
-                    }
-                }
+                let host = self.config.proxy.bind_addr.clone();
+                let port = self.config.proxy.port;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            if on {
+                                reno_platform::enable_system_proxy(&host, port)
+                            } else {
+                                reno_platform::disable_system_proxy()
+                            }
+                            .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::SystemProxyToggled,
+                );
             }
+            Message::SystemProxyToggled(res) => match res {
+                Ok(rep) => {
+                    self.system_proxy_enabled = rep.enabled;
+                    self.system_proxy_note = Some(rep.message.clone());
+                    self.status_banner = Some((!rep.enabled && !rep.endpoint.is_empty(), rep.message));
+                    self.sync_tray();
+                }
+                Err(e) => {
+                    self.status_banner = Some((true, e));
+                }
+            },
             Message::ToggleTheme => {
                 self.config.ui.theme = match self.config.ui.theme {
                     ThemeMode::Dark => ThemeMode::Light,
@@ -752,6 +772,13 @@ impl RenoApp {
             Message::ToggleHttpsFiltering(v) => {
                 self.config.proxy.https_filtering = v;
                 self.sync_config();
+                if v && !self.ca_trusted {
+                    self.status_banner = Some((
+                        true,
+                        "HTTPS Deep Filtering is ON, but Root CA is not installed yet — click 'Install Root CA' to avoid browser SSL warnings."
+                            .into(),
+                    ));
+                }
             }
             Message::ToggleHttp2(v) => {
                 self.config.proxy.http2_enabled = v;
@@ -815,18 +842,38 @@ impl RenoApp {
             }
             Message::InstallRootCa => {
                 let path = self.service.ca().cert_pem_path().to_path_buf();
-                match reno_platform::install_root_ca(&path) {
-                    Ok(report) => {
-                        let summary = report.summary.clone();
-                        let ok = report.installed_automatically;
-                        self.ca_install_report = Some(report);
-                        self.status_banner = Some((!ok, summary));
-                    }
-                    Err(e) => {
-                        self.status_banner = Some((true, e.to_string()));
-                    }
-                }
+                self.status_banner = Some((false, "Installing local Root CA...".into()));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let report =
+                                reno_platform::install_root_ca(&path).map_err(|e| e.to_string())?;
+                            let trusted =
+                                report.installed_automatically || reno_platform::is_root_ca_trusted();
+                            Ok((report, trusted))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::RootCaInstalled,
+                );
             }
+            Message::RootCaInstalled(res) => match res {
+                Ok((report, trusted)) => {
+                    let summary = report.summary.clone();
+                    let ok = report.installed_automatically || trusted;
+                    self.ca_trusted = trusted;
+                    if self.ca_trusted {
+                        self.config.proxy.https_filtering = true;
+                        self.sync_config();
+                    }
+                    self.ca_install_report = Some(report);
+                    self.status_banner = Some((!ok, summary));
+                }
+                Err(e) => {
+                    self.status_banner = Some((true, e));
+                }
+            },
             Message::OpenCertFolder => {
                 if let Err(e) = reno_platform::open_path_in_file_manager(&self.paths.certs_dir) {
                     self.status_banner = Some((true, e.to_string()));

@@ -66,6 +66,146 @@ pub fn open_path_in_file_manager(path: &Path) -> Result<(), PlatformError> {
     open::that(path).map_err(|e| PlatformError::Command(e.to_string()))
 }
 
+/// Checks whether the OS system HTTP/HTTPS proxy is currently pointing at `host:port`.
+pub fn is_system_proxy_active(host: &str, port: u16) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.system.proxy", "mode"])
+            .output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("manual")
+        {
+            let h_ok = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.system.proxy.http", "host"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(host))
+                .unwrap_or(false);
+            let p_ok = std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.system.proxy.http", "port"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == port.to_string())
+                .unwrap_or(false);
+            if h_ok && p_ok {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let port_str = port.to_string();
+        for svc in list_macos_services() {
+            if let Ok(out) = std::process::Command::new("networksetup")
+                .args(["-getwebproxy", &svc])
+                .output()
+                && out.status.success()
+            {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                if txt.contains("Enabled: Yes")
+                    && txt.contains(host)
+                    && txt.contains(&port_str)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let enabled = std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyEnable"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+            .unwrap_or(false);
+        if !enabled {
+            return false;
+        }
+        let endpoint = format!("{host}:{port}");
+        std::process::Command::new("reg")
+            .args(["query", key, "/v", "ProxyServer"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&endpoint))
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (host, port);
+        false
+    }
+}
+
+/// Checks whether `RenoAdblock Local Root CA` is installed in the OS or browser trust store.
+pub fn is_root_ca_trusted() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/usr/local/share/ca-certificates/renoadblock-root-ca.crt").exists()
+            || Path::new("/etc/ca-certificates/trust-source/anchors/renoadblock-root-ca.crt")
+                .exists()
+        {
+            return true;
+        }
+        if let Some(home) = dirs::home_dir() {
+            let nssdb = home.join(".pki/nssdb");
+            if nssdb.exists() {
+                let db_arg = format!("sql:{}", nssdb.display());
+                if run_cmd(
+                    "certutil",
+                    &["-d", &db_arg, "-L", "-n", "RenoAdblock Local Root CA"],
+                ) {
+                    return true;
+                }
+            }
+        }
+        for profile in firefox_ca::discover_firefox_profiles() {
+            let db_arg = format!("sql:{}", profile.display());
+            if run_cmd(
+                "certutil",
+                &["-d", &db_arg, "-L", "-n", "RenoAdblock Local Root CA"],
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let keychain = dirs::home_dir()
+            .map(|h| h.join("Library/Keychains/login.keychain-db"))
+            .unwrap_or_else(|| std::path::PathBuf::from("login.keychain-db"));
+        std::process::Command::new("security")
+            .args([
+                "find-certificate",
+                "-c",
+                "RenoAdblock Local Root CA",
+                &keychain.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("certutil")
+            .args(["-user", "-verifystore", "Root", "RenoAdblock Local Root CA"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 pub fn enable_system_proxy(host: &str, port: u16) -> Result<SystemProxyReport, PlatformError> {
     let endpoint = format!("{host}:{port}");
     let snippet = proxy_env_snippet(host, port);
@@ -301,7 +441,7 @@ fn enable_linux_proxy(
     };
 
     Ok(SystemProxyReport {
-        enabled: true,
+        enabled: !configured.is_empty(),
         endpoint: endpoint.to_string(),
         message,
         shell_snippet: snippet.to_string(),
@@ -335,6 +475,10 @@ fn install_ca_linux(cert_pem_path: &Path) -> Result<CaInstallReport, PlatformErr
     // 1. User-level NSS database (Chrome, Chromium, Brave, Edge, Vivaldi) — requires NO sudo!
     if let Some(home) = dirs::home_dir() {
         let nssdb = home.join(".pki/nssdb");
+        if !nssdb.exists() && std::fs::create_dir_all(&nssdb).is_ok() {
+            let db_arg = format!("sql:{}", nssdb.display());
+            let _ = run_cmd("certutil", &["-d", &db_arg, "-N", "--empty-password"]);
+        }
         if nssdb.exists() {
             let db_arg = format!("sql:{}", nssdb.display());
             let cert_str = cert_pem_path.to_string_lossy().to_string();

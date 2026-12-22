@@ -182,9 +182,27 @@ pub fn view(app: &RenoApp) -> Element<'_, Message> {
     let mut ca_col = column![
         row![
             column![
-                text(tr(lang, "Local Root CA Certificate (ECDSA P-256)", "Chứng chỉ Root CA cục bộ (ECDSA P-256)"))
-                    .size(16)
-                    .color(t.fg),
+                row![
+                    text(tr(lang, "Local Root CA Certificate (ECDSA P-256)", "Chứng chỉ Root CA cục bộ (ECDSA P-256)"))
+                        .size(16)
+                        .color(t.fg),
+                    container(
+                        text(if app.ca_trusted {
+                            tr(lang, "TRUSTED", "ĐÃ TIN CẬY")
+                        } else {
+                            tr(lang, "NOT INSTALLED", "CHƯA CÀI")
+                        })
+                        .size(11)
+                        .color(if app.ca_trusted { t.accent } else { t.warning })
+                    )
+                    .padding([2, 8])
+                    .style(theme::pill_badge_style(
+                        if app.ca_trusted { t.accent_soft } else { t.warning_soft },
+                        if app.ca_trusted { t.accent } else { t.warning }
+                    )),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
                 text(tr(
                     lang,
                     "Generated uniquely on your machine. Auto-installs into OS trust store, Chrome/Brave NSS, and Firefox profiles/policies.",
