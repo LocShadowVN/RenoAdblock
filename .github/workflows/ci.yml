@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,16 +17,27 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   APP_VERSION: "1.1.0"
 
 jobs:
   build-installers:
     name: Build, Offline E2E & Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Skip redundant macOS runner queue contention on regular branch pushes;
+    # always build macOS on release tags (`v*`) and manual `workflow_dispatch`.
+    if: >-
+      matrix.os != 'macos-latest' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
 
     steps:
       - name: Checkout repository
@@ -46,25 +58,37 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (warm across retries)
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: reno-ci-v2
+          cache-on-failure: true
 
-      - name: Install Linux GUI & packaging dependencies
+      - name: Install Linux GUI, fast lld linker & packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            lld \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxi-dev libxrandr-dev libfontconfig1-dev pkg-config \
             dpkg-dev fakeroot
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: Configure parallel multi-threaded Cargo jobs
+        shell: bash
+        run: |
+          CPUS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+          echo "CARGO_BUILD_JOBS=${CPUS}" >> "$GITHUB_ENV"
+          echo "Using CARGO_BUILD_JOBS=${CPUS}"
+
+      - name: Run strict clippy lints (fail-fast)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run full workspace unit & comprehensive offline E2E tests
         run: cargo test --workspace -- --nocapture
 
-      - name: Run strict clippy lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Build release binary
+      - name: Build release binary (parallel ThinLTO)
         run: cargo build --release -p reno-app
 
       - name: Package Linux .deb & .tar.gz
@@ -108,8 +132,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (warm across retries)
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: reno-ci-live-v2
+          cache-on-failure: true
+
+      - name: Install fast lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - name: Run Live Internet E2E Benchmark (Real EasyList/EasyPrivacy/AdGuard + 10 Websites + 10 Ad Probes + DoH DNS)
         env:

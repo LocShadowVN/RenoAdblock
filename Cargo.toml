@@ -64,3 +64,9 @@ reno-engine = { path = "crates/reno-engine" }
 reno-tls = { path = "crates/reno-tls" }
 reno-proxy = { path = "crates/reno-proxy" }
 reno-platform = { path = "crates/reno-platform" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "symbols"

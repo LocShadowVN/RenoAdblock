@@ -15,8 +15,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use reno_core::{
-    AppConfig, AppFilterMode, AppPaths, DnsBlockMode, DnsUpstream, FilterAction, LogFilter,
-    TelemetryHub,
+    AppConfig, AppPaths, DnsBlockMode, DnsUpstream, LogFilter, TelemetryHub,
 };
 use reno_engine::{FilterEngineBuilder, BUILTIN_STARTER_RULES};
 use reno_proxy::dns::{build_blocked_dns_response, parse_dns_question, DnsServer};
@@ -1013,6 +1012,7 @@ async fn e2e_12_per_app_attribution_and_per_app_bypass() {
     let entries = h.telemetry.log.query(LogFilter::All, "", 10);
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
+        use reno_core::{AppFilterMode, FilterAction};
         let detected_app = entries
             .first()
             .and_then(|e| e.app_name.clone())
